@@ -521,10 +521,7 @@ def _apply_session_rpc(
         mode_label = mode_map.get(session.game_mode, tr("rpc_mode_play"))
         party_id = f"regama-planet-{session.planet_id}" if session.planet_id else None
         party_size = (max(1, session.player_count), 16) if session.planet_id else None
-        buttons = []
-        if session.planet_id:
-            buttons.append({"label": tr("rpc_btn_open_game"), "url": f"{base}games/play/{session.planet_id}"})
-        buttons.append({"label": "regama.xyz", "url": base})
+        join_secret = f"{JOIN_SECRET_PREFIX}{session.planet_id}" if session.planet_id else None
 
         if session.image_url:
             rpc.set_activity(
@@ -537,7 +534,7 @@ def _apply_session_rpc(
                 small_text=f"Regama v{game_ver} • Linux",
                 party_id=party_id,
                 party_size=party_size,
-                buttons=buttons,
+                join_secret=join_secret,
                 website_url=base,
             )
         else:
@@ -549,7 +546,7 @@ def _apply_session_rpc(
                 large_text=f"Regama v{game_ver} • Linux",
                 party_id=party_id,
                 party_size=party_size,
-                buttons=buttons,
+                join_secret=join_secret,
                 website_url=base,
             )
         return
