@@ -35,12 +35,10 @@ from .config import (
     get_prefix_dir,
 )
 from .discord_rpc import (
-    JOIN_SECRET_PREFIX,
     REGAMA_DISCORD_LARGE_IMAGE,
     DiscordRPC,
     RegamaSessionInfo,
     RegamaSessionWatcher,
-    parse_join_secret_planet_id,
 )
 from .i18n import SUPPORTED_LANGUAGES, set_language, tr
 from .protocol import (
@@ -476,13 +474,12 @@ def _apply_session_rpc(
     start_ts: Optional[int],
     game_ver: str,
 ) -> None:
-    """Format rich, game-aware Discord presence (map name, map cover image, mode, buttons)."""
+    """Format clean plain Discord Rich Presence (map name, cover thumbnail, mode, player count)."""
     if not config.discord_rpc:
         rpc.stop()
         return
 
     rpc.start()
-    base = config.website_url if config.website_url.endswith("/") else config.website_url + "/"
 
     if not game_running:
         rpc.set_activity(
@@ -490,8 +487,6 @@ def _apply_session_rpc(
             state=tr("rpc_in_launcher", ver=game_ver),
             large_image=REGAMA_DISCORD_LARGE_IMAGE,
             large_text=f"Regama Linux Launcher v{__version__}",
-            buttons=[{"label": "regama.xyz", "url": base}],
-            website_url=base,
         )
         return
 
@@ -503,16 +498,12 @@ def _apply_session_rpc(
     }
 
     if session and session.game_mode in (2, 3):
-        details = mode_map[session.game_mode]
-        state = f"Regama • v{game_ver}"
         rpc.set_activity(
-            details=details,
-            state=state,
+            details=mode_map[session.game_mode],
+            state=f"Regama • v{game_ver}",
             start_timestamp=start_ts or int(time.time()),
             large_image=REGAMA_DISCORD_LARGE_IMAGE,
             large_text=f"Regama v{game_ver} (Linux)",
-            buttons=[{"label": "regama.xyz", "url": base}],
-            website_url=base,
         )
         return
 
@@ -521,10 +512,6 @@ def _apply_session_rpc(
         mode_label = mode_map.get(session.game_mode, tr("rpc_mode_play"))
         party_id = f"regama-planet-{session.planet_id}" if session.planet_id else None
         party_size = (max(1, session.player_count), 16) if session.planet_id else None
-        buttons = []
-        if session.planet_id:
-            buttons.append({"label": tr("rpc_btn_open_game"), "url": f"{base}games/play/{session.planet_id}"})
-        buttons.append({"label": "regama.xyz", "url": base})
 
         if session.image_url:
             rpc.set_activity(
@@ -537,8 +524,6 @@ def _apply_session_rpc(
                 small_text=f"Regama v{game_ver} • Linux",
                 party_id=party_id,
                 party_size=party_size,
-                buttons=buttons,
-                website_url=base,
             )
         else:
             rpc.set_activity(
@@ -549,20 +534,15 @@ def _apply_session_rpc(
                 large_text=f"Regama v{game_ver} • Linux",
                 party_id=party_id,
                 party_size=party_size,
-                buttons=buttons,
-                website_url=base,
             )
         return
 
-    # Initial loading state before Player.log writes WEBPARAMS / planet name
     rpc.set_activity(
         details=tr("rpc_playing_details"),
         state=tr("rpc_playing_state"),
         start_timestamp=start_ts or int(time.time()),
         large_image=REGAMA_DISCORD_LARGE_IMAGE,
         large_text=f"Regama v{game_ver} • Linux",
-        buttons=[{"label": "regama.xyz", "url": base}],
-        website_url=base,
     )
 
 
@@ -575,7 +555,7 @@ class RegamaLauncherWindow(Gtk.Window):
         set_language(self.config.language)
 
         self.logs = LogSink()
-        self.rpc = DiscordRPC(on_log=self.logs.log, on_join=self._on_discord_join_invite)
+        self.rpc = DiscordRPC(on_log=self.logs.log)
         self._game_running = False
         self._game_start_ts: Optional[int] = None
         self._session_info: Optional[RegamaSessionInfo] = None
@@ -751,13 +731,6 @@ class RegamaLauncherWindow(Gtk.Window):
         self.btn_install_update.get_style_context().add_class("regama-btn-green")
         self.btn_install_update.connect("clicked", self._on_install_or_update)
         btn_row.pack_start(self.btn_install_update, True, True, 0)
-
-        self.btn_copy_invite = Gtk.Button(label="")
-        self.btn_copy_invite.get_style_context().add_class("regama-btn-default")
-        self.btn_copy_invite.connect("clicked", self._on_copy_invite_link)
-        self.btn_copy_invite.set_no_show_all(True)
-        self.btn_copy_invite.hide()
-        btn_row.pack_start(self.btn_copy_invite, False, False, 0)
 
         self.btn_cancel = Gtk.Button(label="")
         self.btn_cancel.get_style_context().add_class("regama-btn-danger")
@@ -970,7 +943,6 @@ class RegamaLauncherWindow(Gtk.Window):
         self.exp_manual_uri.set_label(tr("exp_manual_uri"))
         self.btn_manual_go.set_label(tr("btn_launch"))
         self.btn_open_site.set_label(tr("btn_open_site"))
-        self.btn_copy_invite.set_label(tr("btn_copy_invite"))
         self.btn_cancel.set_label(tr("btn_cancel"))
         if not self._busy:
             self.lbl_progress.set_text(tr("status_ready"))
@@ -1005,14 +977,6 @@ class RegamaLauncherWindow(Gtk.Window):
         self._refresh_status_labels()
         self._sync_discord_rpc()
 
-    def _on_discord_join_invite(self, secret: str) -> None:
-        planet_id = parse_join_secret_planet_id(secret)
-        if not planet_id:
-            return
-        self.logs.log(tr("log_discord_join", id=planet_id))
-        base = self.config.website_url if self.config.website_url.endswith("/") else self.config.website_url + "/"
-        _open_path_or_url(f"{base}games/play/{planet_id}")
-
     def _on_session_info_update(self, info: RegamaSessionInfo) -> None:
         self._session_info = info
         if info.planet_name:
@@ -1021,10 +985,6 @@ class RegamaLauncherWindow(Gtk.Window):
 
     def _sync_discord_rpc(self) -> None:
         ver = get_installed_game_version() or (self.latest_info.game_version if self.latest_info else "?")
-        if self._game_running and self._session_info and self._session_info.planet_id:
-            self.btn_copy_invite.show()
-        else:
-            self.btn_copy_invite.hide()
         _apply_session_rpc(
             self.rpc,
             self.config,
@@ -1033,17 +993,6 @@ class RegamaLauncherWindow(Gtk.Window):
             self._game_start_ts,
             ver,
         )
-
-    def _on_copy_invite_link(self, _btn: Gtk.Button) -> None:
-        if not (self._session_info and self._session_info.planet_id):
-            return
-        base = self.config.website_url if self.config.website_url.endswith("/") else self.config.website_url + "/"
-        url = f"{base}games/play/{self._session_info.planet_id}"
-        cb = Gtk.Clipboard.get(Gdk.SELECTION_CLIPBOARD)
-        cb.set_text(url, -1)
-        msg = tr("log_invite_copied", url=url)
-        self.logs.log(msg)
-        self._set_progress(1.0, msg)
 
     # ------------------------------------------------------------ Actions --
 
@@ -1433,7 +1382,7 @@ class ProtocolSplashWindow(Gtk.Window):
         self.config = LauncherConfig.load()
         set_language(self.config.language)
         self.logs = LogSink()
-        self.rpc = DiscordRPC(on_log=self.logs.log, on_join=self._on_discord_join_invite)
+        self.rpc = DiscordRPC(on_log=self.logs.log)
         self._switched_to_full = False
         self._game_exited = False
         self._hidden_for_rpc = False
@@ -1452,8 +1401,6 @@ class ProtocolSplashWindow(Gtk.Window):
                 state=tr("splash_starting"),
                 large_image=REGAMA_DISCORD_LARGE_IMAGE,
                 large_text=f"Regama Linux Launcher v{__version__}",
-                buttons=[{"label": "regama.xyz", "url": self.config.website_url}],
-                website_url=self.config.website_url,
             )
 
         self.get_style_context().add_class("regama-window")
@@ -1526,14 +1473,6 @@ class ProtocolSplashWindow(Gtk.Window):
         self.progressbar.set_fraction(max(0.0, min(1.0, frac)))
         self.lbl_status.set_text(text)
         return False
-
-    def _on_discord_join_invite(self, secret: str) -> None:
-        planet_id = parse_join_secret_planet_id(secret)
-        if not planet_id:
-            return
-        self.logs.log(tr("log_discord_join", id=planet_id))
-        base = self.config.website_url if self.config.website_url.endswith("/") else self.config.website_url + "/"
-        _open_path_or_url(f"{base}games/play/{planet_id}")
 
     def _on_session_info_update(self, info: RegamaSessionInfo) -> None:
         self._session_info = info

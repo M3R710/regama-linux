@@ -1,4 +1,4 @@
-"""Zero-dependency Linux Discord Rich Presence (Unix IPC), chat invites (ACTIVITY_JOIN), and live Regama session watcher."""
+"""Zero-dependency Linux Discord Rich Presence (Unix IPC) + live Regama session watcher."""
 
 from __future__ import annotations
 
@@ -6,7 +6,6 @@ import html
 import json
 import os
 import re
-import select
 import socket
 import struct
 import threading
@@ -26,7 +25,6 @@ REGAMA_DISCORD_LARGE_IMAGE = (
     "https://cdn.discordapp.com/app-icons/1517879792962244758/0216f0972aed2bfdc691a779a4bf157a.png"
 )
 REGAMA_PLANET_IMAGE_TMPL = "https://cdn.regama.xyz/generated/planets/images/{planet_id}.jpg"
-JOIN_SECRET_PREFIX = "regama:planet:"
 
 OP_HANDSHAKE = 0
 OP_FRAME = 1
@@ -42,18 +40,6 @@ class RegamaSessionInfo:
     game_mode: Optional[int] = None  # 0=Build, 1=Play, 2=Avatar, 3=Model
     image_url: Optional[str] = None
     player_count: int = 1
-
-
-def parse_join_secret_planet_id(secret: str) -> Optional[int]:
-    """Parse 'regama:planet:<id>' from Discord ACTIVITY_JOIN secret."""
-    if not secret:
-        return None
-    s = secret.strip()
-    if s.startswith(JOIN_SECRET_PREFIX):
-        rest = s[len(JOIN_SECRET_PREFIX):].strip()
-        if rest.isdigit():
-            return int(rest)
-    return None
 
 
 def find_discord_ipc_sockets() -> list[str]:
@@ -99,7 +85,6 @@ def find_discord_ipc_sockets() -> list[str]:
         for sub in subpaths:
             _check_dir(base / sub if sub else base)
 
-        # Also scan Flatpak per-app xdg-run sandboxes (e.g. .flatpak/dev.vencord.Vesktop/xdg-run/)
         flatpak_root = base / ".flatpak"
         if flatpak_root.is_dir():
             try:
@@ -307,17 +292,15 @@ class RegamaSessionWatcher:
 
 
 class DiscordRPC:
-    """Thread-safe Discord IPC Rich Presence manager supporting chat invites (party + secrets.join + ACTIVITY_JOIN)."""
+    """Thread-safe plain Discord IPC Rich Presence manager with background auto-reconnect."""
 
     def __init__(
         self,
         client_id: str = REGAMA_DISCORD_CLIENT_ID,
         on_log: Optional[Callable[[str], None]] = None,
-        on_join: Optional[Callable[[str], None]] = None,
     ) -> None:
         self.client_id = client_id
         self._log = on_log or (lambda _m: None)
-        self._on_join = on_join
         self._sock: Optional[socket.socket] = None
         self._socket_path: Optional[str] = None
         self._lock = threading.Lock()
@@ -360,11 +343,8 @@ class DiscordRPC:
         large_text: str = "Regama",
         small_image: Optional[str] = None,
         small_text: Optional[str] = None,
-        buttons: Optional[list[dict[str, str]]] = None,
         party_id: Optional[str] = None,
         party_size: Optional[tuple[int, int]] = None,
-        join_secret: Optional[str] = None,
-        website_url: str = "https://regama.xyz/",
     ) -> None:
         assets: dict[str, str] = {
             "large_image": large_image or REGAMA_DISCORD_LARGE_IMAGE,
@@ -382,28 +362,12 @@ class DiscordRPC:
         }
         if start_timestamp is not None:
             activity["timestamps"] = {"start": int(start_timestamp)}
-
         if party_size:
             p_cur, p_max = party_size
             activity["party"] = {
                 "id": (party_id or "regama-party")[:128],
                 "size": [max(1, int(p_cur)), max(max(1, int(p_cur)), int(p_max))],
             }
-
-        # Discord RPC allows party + buttons together (only secrets + buttons conflict).
-        if join_secret:
-            if "party" not in activity:
-                activity["party"] = {"id": (party_id or "regama-party")[:128], "size": [1, 16]}
-            activity["secrets"] = {"join": join_secret[:128]}
-        else:
-            final_buttons = buttons if buttons is not None else [{"label": "regama.xyz", "url": website_url}]
-            clean_buttons = [
-                {"label": b["label"][:32], "url": b["url"]}
-                for b in final_buttons[:2]
-                if b.get("label") and b.get("url")
-            ]
-            if clean_buttons:
-                activity["buttons"] = clean_buttons
 
         with self._lock:
             self._activity = activity
@@ -448,23 +412,6 @@ class DiscordRPC:
             data = {}
         return opcode, data
 
-    def _handle_incoming_frame_locked(self, opcode: int, data: dict) -> None:
-        if opcode == OP_PING:
-            try:
-                self._send_locked(OP_PONG, data)
-            except Exception:
-                pass
-            return
-        if opcode == OP_CLOSE:
-            raise ConnectionError("Discord IPC requested close")
-        if opcode == OP_FRAME:
-            evt = data.get("evt")
-            if evt == "ACTIVITY_JOIN":
-                secret = str((data.get("data") or {}).get("secret") or "")
-                if secret and self._on_join:
-                    cb = self._on_join
-                    threading.Thread(target=cb, args=(secret,), daemon=True).start()
-
     def _connect_locked(self) -> bool:
         for sock_path in find_discord_ipc_sockets():
             s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
@@ -475,22 +422,6 @@ class DiscordRPC:
                 self._send_locked(OP_HANDSHAKE, {"v": 1, "client_id": self.client_id})
                 opcode, _data = self._recv_frame_locked()
                 if opcode == OP_FRAME:
-                    # Subscribe to ACTIVITY_JOIN so clicking Join on Discord chat invites opens the map
-                    try:
-                        self._send_locked(
-                            OP_FRAME,
-                            {
-                                "cmd": "SUBSCRIBE",
-                                "evt": "ACTIVITY_JOIN",
-                                "args": {},
-                                "nonce": str(uuid.uuid4()),
-                            },
-                        )
-                        op_sub, data_sub = self._recv_frame_locked()
-                        self._handle_incoming_frame_locked(op_sub, data_sub)
-                    except Exception:
-                        pass
-
                     self._socket_path = sock_path
                     self._connected = True
                     self._dirty = True
@@ -515,8 +446,7 @@ class DiscordRPC:
         }
         self._send_locked(OP_FRAME, payload)
         try:
-            op, data = self._recv_frame_locked()
-            self._handle_incoming_frame_locked(op, data)
+            self._recv_frame_locked()
         except socket.timeout:
             pass
         self._dirty = False
@@ -546,7 +476,6 @@ class DiscordRPC:
     def _loop(self) -> None:
         reconnect_backoff = 0.0
         while not self._stop_event.is_set():
-            sock_to_poll: Optional[socket.socket] = None
             with self._lock:
                 if not self._enabled:
                     self._clear_and_close_locked()
@@ -563,24 +492,5 @@ class DiscordRPC:
                     except Exception:
                         self._clear_and_close_locked()
                         reconnect_backoff = time.monotonic() + 5.0
-                if self._connected and self._sock is not None:
-                    sock_to_poll = self._sock
 
-            if sock_to_poll is not None:
-                try:
-                    readable, _, _ = select.select([sock_to_poll], [], [], 0.35)
-                except Exception:
-                    readable = []
-                if readable:
-                    with self._lock:
-                        if self._connected and self._sock is sock_to_poll:
-                            try:
-                                op, data = self._recv_frame_locked()
-                                self._handle_incoming_frame_locked(op, data)
-                            except socket.timeout:
-                                pass
-                            except Exception:
-                                self._clear_and_close_locked()
-                                reconnect_backoff = time.monotonic() + 5.0
-            else:
-                self._stop_event.wait(0.5)
+            self._stop_event.wait(0.8)
