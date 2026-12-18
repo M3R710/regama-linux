@@ -66,6 +66,7 @@ class LauncherConfig:
     auto_update: bool = True
     close_existing_sessions: bool = True
     close_after_protocol_launch: bool = True
+    discord_rpc: bool = True
     prefer_ipv4: bool = True
     window_width: int = 800
     window_height: int = 600

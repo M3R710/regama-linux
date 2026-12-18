@@ -25,6 +25,7 @@ Resmi Windows `RegamaLauncher.exe` ile uyumlu şekilde çalışır: oyunu indiri
 - **Akıllı Çalıştırıcı Algılama:** Sistemdeki `umu-run + GE-Proton`, Steam Proton ve `Wine` kurulumlarını otomatik algılar.
 - **Tek Tıkla GE-Proton Kurulumu:** Sistemde GE-Proton yoksa (veya güncel değilse) GitHub (`GloriousEggroll/proton-ge-custom`) üzerinden otomatik indirip `~/.local/share/regama/runners/` altına kurar. Güncel GE-Proton sistemde zaten varsa yeniden indirmez.
 - **Çoklu Dil Desteği:** **Türkçe, English, Español, Polski ve Русский** dillerini destekler (sistem dilini otomatik algılar veya Ayarlar'dan anında değiştirilebilir).
+- **Discord Rich Presence (RPC):** Yerel Discord, Flatpak/Snap Discord ve Vesktop (`arRPC`) ile ek kütüphane gerektirmeden çalışır; launcher ve oyun durumunu canlı süre sayacıyla gösterir (Ayarlar'dan açılıp kapatılabilir).
 - **İzole Prefix & Bakım:** Oyun için ayrı Wine/Proton prefix'i (`~/.local/share/regama/prefix`), protokol onarma, prefix sıfırlama ve canlı kayıt (log) görüntüleme.
 
 ---

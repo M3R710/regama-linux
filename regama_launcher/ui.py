@@ -6,6 +6,7 @@ import datetime
 import shutil
 import subprocess
 import threading
+import time
 from pathlib import Path
 from typing import Optional
 
@@ -33,6 +34,7 @@ from .config import (
     get_logs_dir,
     get_prefix_dir,
 )
+from .discord_rpc import DiscordRPC
 from .i18n import SUPPORTED_LANGUAGES, set_language, tr
 from .protocol import (
     build_game_launch_arg,
@@ -468,6 +470,9 @@ class RegamaLauncherWindow(Gtk.Window):
         set_language(self.config.language)
 
         self.logs = LogSink()
+        self.rpc = DiscordRPC(on_log=self.logs.log)
+        self._game_running = False
+        self._game_start_ts: Optional[int] = None
         self.runners: list[RunnerOption] = detect_runners()
         self.latest_info: Optional[LatestVersionInfo] = None
         self._proton_up_to_date = False
@@ -491,6 +496,7 @@ class RegamaLauncherWindow(Gtk.Window):
         self.connect("delete-event", self._on_close)
 
         self.logs.log(tr("log_ready", app=APP_NAME, version=__version__))
+        self._sync_discord_rpc()
         self._refresh_status_labels()
         self._check_updates_async(then_launch_uri=initial_uri)
 
@@ -707,7 +713,16 @@ class RegamaLauncherWindow(Gtk.Window):
         self.chk_close_proto.set_active(self.config.close_after_protocol_launch)
         self.chk_close_proto.connect("toggled", self._on_setting_changed)
 
-        for chk in (self.chk_auto_update, self.chk_close_sessions, self.chk_close_proto):
+        self.chk_discord_rpc = Gtk.CheckButton(label="")
+        self.chk_discord_rpc.set_active(self.config.discord_rpc)
+        self.chk_discord_rpc.connect("toggled", self._on_setting_changed)
+
+        for chk in (
+            self.chk_auto_update,
+            self.chk_close_sessions,
+            self.chk_close_proto,
+            self.chk_discord_rpc,
+        ):
             box.pack_start(chk, False, False, 0)
 
         box.pack_start(Gtk.Separator(orientation=Gtk.Orientation.HORIZONTAL), False, False, 2)
@@ -849,6 +864,7 @@ class RegamaLauncherWindow(Gtk.Window):
         self.chk_auto_update.set_label(tr("chk_auto_update"))
         self.chk_close_sessions.set_label(tr("chk_close_sessions"))
         self.chk_close_proto.set_label(tr("chk_close_proto"))
+        self.chk_discord_rpc.set_label(tr("chk_discord_rpc"))
         self.lbl_sec_maintenance.set_text(tr("sec_maintenance"))
         self.btn_proto_maint.set_label(tr("btn_repair_proto_full"))
         self.btn_open_game.set_label(tr("btn_game_folder"))
@@ -868,6 +884,29 @@ class RegamaLauncherWindow(Gtk.Window):
         self._populate_language_combo()
         self._populate_runner_combo()
         self._refresh_status_labels()
+        self._sync_discord_rpc()
+
+    def _sync_discord_rpc(self) -> None:
+        if not self.config.discord_rpc:
+            self.rpc.stop()
+            return
+        self.rpc.start()
+        ver = get_installed_game_version() or (self.latest_info.game_version if self.latest_info else "?")
+        if self._game_running:
+            self.rpc.set_activity(
+                details=tr("rpc_playing_details"),
+                state=tr("rpc_playing_state", ver=ver),
+                start_timestamp=self._game_start_ts or int(time.time()),
+                large_text=f"Regama v{ver}",
+                website_url=self.config.website_url,
+            )
+        else:
+            self.rpc.set_activity(
+                details=tr("rpc_launcher_details"),
+                state=tr("rpc_in_launcher"),
+                large_text=f"Regama Linux Launcher v{__version__}",
+                website_url=self.config.website_url,
+            )
 
     # ------------------------------------------------------------ Actions --
 
@@ -971,7 +1010,9 @@ class RegamaLauncherWindow(Gtk.Window):
         self.config.auto_update = self.chk_auto_update.get_active()
         self.config.close_existing_sessions = self.chk_close_sessions.get_active()
         self.config.close_after_protocol_launch = self.chk_close_proto.get_active()
+        self.config.discord_rpc = self.chk_discord_rpc.get_active()
         self.config.save()
+        self._sync_discord_rpc()
         self._refresh_status_labels()
 
     def _check_updates_async(self, then_launch_uri: Optional[str] = None) -> None:
@@ -1130,7 +1171,16 @@ class RegamaLauncherWindow(Gtk.Window):
                 self.logs.log(tr("log_decoding_uri"))
                 launch_arg = build_game_launch_arg(uri, website_url=self.config.website_url)
             self._set_progress(1.0, tr("prog_launching"))
-            launch_game(self.config, launch_arg=launch_arg, on_log=self.logs.log)
+            self._game_running = True
+            self._game_start_ts = int(time.time())
+            self._sync_discord_rpc()
+
+            def _on_game_exit(_code: int) -> None:
+                self._game_running = False
+                self._game_start_ts = None
+                GLib.idle_add(self._sync_discord_rpc)
+
+            launch_game(self.config, launch_arg=launch_arg, on_log=self.logs.log, on_exit=_on_game_exit)
             self.logs.log(tr("log_launched"))
             self._set_progress(1.0, tr("prog_running"))
             if uri and self._initial_uri and self.config.close_after_protocol_launch:
@@ -1217,6 +1267,7 @@ class RegamaLauncherWindow(Gtk.Window):
         return resp == Gtk.ResponseType.YES
 
     def _quit_cleanly(self) -> bool:
+        self.rpc.stop()
         Gtk.main_quit()
         return False
 
@@ -1225,6 +1276,7 @@ class RegamaLauncherWindow(Gtk.Window):
         self.config.window_width = w
         self.config.window_height = h
         self.config.save()
+        self.rpc.stop()
         Gtk.main_quit()
         return False
 
@@ -1238,7 +1290,19 @@ class ProtocolSplashWindow(Gtk.Window):
         self.config = LauncherConfig.load()
         set_language(self.config.language)
         self.logs = LogSink()
+        self.rpc = DiscordRPC(on_log=self.logs.log)
         self._switched_to_full = False
+        self._game_exited = False
+        self._hidden_for_rpc = False
+
+        if self.config.discord_rpc:
+            self.rpc.start()
+            self.rpc.set_activity(
+                details=tr("rpc_launcher_details"),
+                state=tr("splash_starting"),
+                large_text=f"Regama Linux Launcher v{__version__}",
+                website_url=self.config.website_url,
+            )
 
         self.get_style_context().add_class("regama-window")
         self.set_default_size(640, 420)
@@ -1251,7 +1315,7 @@ class ProtocolSplashWindow(Gtk.Window):
             self.set_icon(icon_pb)
 
         self._build_ui()
-        self.connect("delete-event", lambda _w, _e: (Gtk.main_quit(), False)[1])
+        self.connect("delete-event", self._on_splash_close)
 
         threading.Thread(target=self._run_protocol_flow, daemon=True).start()
 
@@ -1311,8 +1375,14 @@ class ProtocolSplashWindow(Gtk.Window):
         self.lbl_status.set_text(text)
         return False
 
+    def _on_splash_close(self, _w: Gtk.Widget, _e: Gdk.Event) -> bool:
+        self.rpc.stop()
+        Gtk.main_quit()
+        return False
+
     def _open_full_ui(self, _btn: Gtk.Button) -> None:
         self._switched_to_full = True
+        self.rpc.stop()
         win = RegamaLauncherWindow(initial_uri=None)
         win.show_all()
         self.hide()
@@ -1354,7 +1424,23 @@ class ProtocolSplashWindow(Gtk.Window):
             self._set_status(0.95, tr("prog_launching"))
             self.logs.log(tr("prog_launching"))
             launch_arg = build_game_launch_arg(self.uri, website_url=self.config.website_url)
-            launch_game(self.config, launch_arg=launch_arg, on_log=self.logs.log)
+
+            if self.config.discord_rpc:
+                ver = get_installed_game_version() or "?"
+                self.rpc.set_activity(
+                    details=tr("rpc_playing_details"),
+                    state=tr("rpc_playing_state", ver=ver),
+                    start_timestamp=int(time.time()),
+                    large_text=f"Regama v{ver}",
+                    website_url=self.config.website_url,
+                )
+
+            def _on_game_exit(_code: int) -> None:
+                self._game_exited = True
+                if self._hidden_for_rpc and not self._switched_to_full:
+                    GLib.idle_add(self._shutdown_after_game)
+
+            launch_game(self.config, launch_arg=launch_arg, on_log=self.logs.log, on_exit=_on_game_exit)
             self._set_status(1.0, tr("splash_launched"))
 
             if self.config.close_after_protocol_launch:
@@ -1363,9 +1449,20 @@ class ProtocolSplashWindow(Gtk.Window):
             self.logs.log(tr("prog_err", err=e))
             self._set_status(0.0, tr("prog_err", err=e))
 
+    def _shutdown_after_game(self) -> bool:
+        self.rpc.stop()
+        Gtk.main_quit()
+        return False
+
     def _auto_close(self) -> bool:
         if not self._switched_to_full:
-            Gtk.main_quit()
+            if self.config.discord_rpc and not self._game_exited:
+                # Hide splash immediately while keeping Discord Rich Presence alive until Regama.exe exits
+                self._hidden_for_rpc = True
+                self.hide()
+            else:
+                self.rpc.stop()
+                Gtk.main_quit()
         return False
 
 

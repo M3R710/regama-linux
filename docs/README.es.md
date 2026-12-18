@@ -25,6 +25,7 @@ Funciona exactamente igual que el `RegamaLauncher.exe` oficial de Windows: desca
 - **Detección inteligente de ejecutores:** Detecta automáticamente `umu-run + GE-Proton`, Proton de Steam y `Wine` del sistema.
 - **Instalador de GE-Proton en un clic:** Si GE-Proton no está instalado (o está desactualizado), descarga la última versión desde GitHub (`GloriousEggroll/proton-ge-custom`) en `~/.local/share/regama/runners/`. Omite la descarga si ya tienes la última versión instalada.
 - **Interfaz multilingüe:** Soporte integrado para **Español, English, Türkçe, Polski y Русский** (detecta el idioma del sistema o se puede cambiar en Ajustes).
+- **Discord Rich Presence (RPC):** Soporte nativo por IPC en Linux (Discord, Flatpak/Snap Discord, Vesktop/arRPC) mostrando tu estado y tiempo de juego en vivo, activable desde Ajustes.
 - **Prefix aislado y mantenimiento:** Prefix dedicado de Wine/Proton (`~/.local/share/regama/prefix`), reparación del protocolo, restablecimiento de prefix y registros en vivo.
 
 ---
