@@ -1,28 +1,44 @@
-"""Zero-dependency Linux Discord Rich Presence (Unix IPC) client for Regama."""
+"""Zero-dependency Linux Discord Rich Presence (Unix IPC) + live Regama session watcher."""
 
 from __future__ import annotations
 
+import html
 import json
 import os
+import re
 import socket
 import struct
 import threading
 import time
 import uuid
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Callable, Optional
+
+import requests
+
+from .config import get_prefix_dir
 
 # Official Regama Discord Application ID & icon extracted from Regama game metadata
 REGAMA_DISCORD_CLIENT_ID = "1517879792962244758"
 REGAMA_DISCORD_LARGE_IMAGE = (
     "https://cdn.discordapp.com/app-icons/1517879792962244758/0216f0972aed2bfdc691a779a4bf157a.png"
 )
+REGAMA_PLANET_IMAGE_TMPL = "https://cdn.regama.xyz/generated/planets/images/{planet_id}.jpg"
 
 OP_HANDSHAKE = 0
 OP_FRAME = 1
 OP_CLOSE = 2
 OP_PING = 3
 OP_PONG = 4
+
+
+@dataclass
+class RegamaSessionInfo:
+    planet_id: Optional[int] = None
+    planet_name: Optional[str] = None
+    game_mode: Optional[int] = None  # 0=Build, 1=Play, 2=Avatar, 3=Model
+    image_url: Optional[str] = None
 
 
 def find_discord_ipc_sockets() -> list[str]:
@@ -80,6 +96,180 @@ def find_discord_ipc_sockets() -> list[str]:
     return candidates
 
 
+def find_regama_player_log() -> Optional[Path]:
+    """Find the most recently modified Regama Unity Player.log inside the Wine/Proton prefix."""
+    users_dir = get_prefix_dir() / "drive_c" / "users"
+    if not users_dir.is_dir():
+        return None
+    matches: list[Path] = []
+    try:
+        for user_dir in users_dir.iterdir():
+            cand = user_dir / "AppData" / "LocalLow" / "Regama" / "Regama" / "Player.log"
+            if cand.is_file():
+                matches.append(cand)
+    except OSError:
+        return None
+    if not matches:
+        return None
+    return max(matches, key=lambda p: p.stat().st_mtime)
+
+
+def _check_planet_image(planet_id: int) -> Optional[str]:
+    url = REGAMA_PLANET_IMAGE_TMPL.format(planet_id=planet_id)
+    try:
+        r = requests.head(url, timeout=5, headers={"User-Agent": "RegamaLinuxLauncher/1.0"})
+        if r.status_code == 200:
+            return url
+    except Exception:
+        pass
+    return None
+
+
+def _fetch_planet_title_fallback(planet_id: int, website_url: str = "https://regama.xyz/") -> Optional[str]:
+    base = website_url if website_url.endswith("/") else website_url + "/"
+    url = f"{base}games/play/{planet_id}"
+    try:
+        r = requests.get(url, timeout=6, headers={"User-Agent": "RegamaLinuxLauncher/1.0"})
+        if r.status_code != 200:
+            return None
+        m = re.search(r'<meta\s+property="og:title"\s+content="([^"]+)"', r.text, re.IGNORECASE)
+        if not m:
+            m = re.search(r"<title>([^<]+)</title>", r.text, re.IGNORECASE)
+        if m:
+            raw = html.unescape(m.group(1)).strip()
+            # Strip trailing " - ReGaMa ..."
+            title = re.split(r"\s+-\s+ReGaMa", raw, maxsplit=1, flags=re.IGNORECASE)[0].strip()
+            return title or None
+    except Exception:
+        pass
+    return None
+
+
+class RegamaSessionWatcher:
+    """Watches Regama's Unity Player.log while the game runs to extract live map name, cover art, and mode."""
+
+    _RE_WEBPARAMS = re.compile(r"WEBPARAMS:\s*(\{.*\})")
+    _RE_PLANET_NAME = re.compile(r"\[DiscordRPC\]\s*planet name\s*=\s*(.+)")
+
+    def __init__(
+        self,
+        on_update: Callable[[RegamaSessionInfo], None],
+        website_url: str = "https://regama.xyz/",
+        on_log: Optional[Callable[[str], None]] = None,
+    ) -> None:
+        self._on_update = on_update
+        self._website_url = website_url
+        self._log = on_log or (lambda _m: None)
+        self._stop_event = threading.Event()
+        self._thread: Optional[threading.Thread] = None
+        self._launch_ts = 0.0
+
+    def start(self, launch_ts: Optional[float] = None) -> None:
+        self.stop()
+        self._launch_ts = launch_ts if launch_ts is not None else time.time()
+        self._stop_event.clear()
+        self._thread = threading.Thread(target=self._run, name="regama-session-watch", daemon=True)
+        self._thread.start()
+
+    def stop(self) -> None:
+        self._stop_event.set()
+        if self._thread and self._thread.is_alive():
+            self._thread.join(timeout=1.0)
+        self._thread = None
+
+    def _run(self) -> None:
+        info = RegamaSessionInfo()
+        pos = 0
+        active_log: Optional[Path] = None
+        fetched_image_for: Optional[int] = None
+        fetched_title_for: Optional[int] = None
+        webparams_seen_at: Optional[float] = None
+
+        while not self._stop_event.is_set():
+            log_path = find_regama_player_log()
+            if log_path is not None:
+                try:
+                    st = log_path.stat()
+                    # Wait until the new game session has touched/rewritten Player.log
+                    if st.st_mtime >= self._launch_ts - 2.0:
+                        if active_log != log_path or st.st_size < pos:
+                            active_log = log_path
+                            pos = 0
+                        with open(log_path, "r", encoding="utf-8", errors="replace") as f:
+                            f.seek(pos)
+                            chunk = f.read()
+                            pos = f.tell()
+                        if chunk:
+                            changed = False
+                            for line in chunk.splitlines():
+                                line = line.strip()
+                                m_wp = self._RE_WEBPARAMS.search(line)
+                                if m_wp:
+                                    try:
+                                        wp = json.loads(m_wp.group(1))
+                                        pid = wp.get("planetID")
+                                        gmode = wp.get("gameMode")
+                                        if isinstance(pid, int) and pid > 0 and pid != info.planet_id:
+                                            info.planet_id = pid
+                                            info.planet_name = None
+                                            info.image_url = None
+                                            webparams_seen_at = time.monotonic()
+                                            changed = True
+                                        if isinstance(gmode, int) and gmode != info.game_mode:
+                                            info.game_mode = gmode
+                                            changed = True
+                                    except Exception:
+                                        pass
+                                m_pn = self._RE_PLANET_NAME.search(line)
+                                if m_pn:
+                                    pname = m_pn.group(1).strip()
+                                    if pname and pname != info.planet_name:
+                                        info.planet_name = pname
+                                        changed = True
+
+                            if info.planet_id and fetched_image_for != info.planet_id:
+                                fetched_image_for = info.planet_id
+                                img = _check_planet_image(info.planet_id)
+                                if img:
+                                    info.image_url = img
+                                    changed = True
+
+                            if changed:
+                                self._on_update(
+                                    RegamaSessionInfo(
+                                        planet_id=info.planet_id,
+                                        planet_name=info.planet_name,
+                                        game_mode=info.game_mode,
+                                        image_url=info.image_url,
+                                    )
+                                )
+                except OSError:
+                    pass
+
+            # If we got planetID but Player.log didn't emit [DiscordRPC] planet name within 2s, fetch title from web
+            if (
+                info.planet_id
+                and not info.planet_name
+                and fetched_title_for != info.planet_id
+                and webparams_seen_at is not None
+                and (time.monotonic() - webparams_seen_at) >= 2.0
+            ):
+                fetched_title_for = info.planet_id
+                title = _fetch_planet_title_fallback(info.planet_id, self._website_url)
+                if title:
+                    info.planet_name = title
+                    self._on_update(
+                        RegamaSessionInfo(
+                            planet_id=info.planet_id,
+                            planet_name=info.planet_name,
+                            game_mode=info.game_mode,
+                            image_url=info.image_url,
+                        )
+                    )
+
+            self._stop_event.wait(0.6)
+
+
 class DiscordRPC:
     """Thread-safe Discord IPC Rich Presence manager with background auto-reconnect."""
 
@@ -128,20 +318,36 @@ class DiscordRPC:
         details: str,
         state: str,
         start_timestamp: Optional[int] = None,
+        large_image: Optional[str] = None,
         large_text: str = "Regama",
+        small_image: Optional[str] = None,
+        small_text: Optional[str] = None,
+        buttons: Optional[list[dict[str, str]]] = None,
         website_url: str = "https://regama.xyz/",
     ) -> None:
+        assets: dict[str, str] = {
+            "large_image": large_image or REGAMA_DISCORD_LARGE_IMAGE,
+            "large_text": large_text[:128],
+        }
+        if small_image:
+            assets["small_image"] = small_image
+            if small_text:
+                assets["small_text"] = small_text[:128]
+
+        final_buttons = buttons if buttons is not None else [{"label": "regama.xyz", "url": website_url}]
+        clean_buttons = [
+            {"label": b["label"][:32], "url": b["url"]}
+            for b in final_buttons[:2]
+            if b.get("label") and b.get("url")
+        ]
+
         activity: dict = {
             "details": details[:128],
             "state": state[:128],
-            "assets": {
-                "large_image": REGAMA_DISCORD_LARGE_IMAGE,
-                "large_text": large_text[:128],
-            },
-            "buttons": [
-                {"label": "regama.xyz", "url": website_url},
-            ],
+            "assets": assets,
         }
+        if clean_buttons:
+            activity["buttons"] = clean_buttons
         if start_timestamp is not None:
             activity["timestamps"] = {"start": int(start_timestamp)}
 

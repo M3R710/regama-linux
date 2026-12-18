@@ -34,7 +34,12 @@ from .config import (
     get_logs_dir,
     get_prefix_dir,
 )
-from .discord_rpc import DiscordRPC
+from .discord_rpc import (
+    REGAMA_DISCORD_LARGE_IMAGE,
+    DiscordRPC,
+    RegamaSessionInfo,
+    RegamaSessionWatcher,
+)
 from .i18n import SUPPORTED_LANGUAGES, set_language, tr
 from .protocol import (
     build_game_launch_arg,
@@ -461,6 +466,98 @@ def _wrap_regama_shell(
     return overlay
 
 
+def _apply_session_rpc(
+    rpc: DiscordRPC,
+    config: LauncherConfig,
+    session: Optional[RegamaSessionInfo],
+    game_running: bool,
+    start_ts: Optional[int],
+    game_ver: str,
+) -> None:
+    """Format rich, game-aware Discord presence (map name, map cover image, mode, buttons)."""
+    if not config.discord_rpc:
+        rpc.stop()
+        return
+
+    rpc.start()
+    base = config.website_url if config.website_url.endswith("/") else config.website_url + "/"
+
+    if not game_running:
+        rpc.set_activity(
+            details=tr("rpc_launcher_details"),
+            state=tr("rpc_in_launcher", ver=game_ver),
+            large_image=REGAMA_DISCORD_LARGE_IMAGE,
+            large_text=f"Regama Linux Launcher v{__version__}",
+            buttons=[{"label": "regama.xyz", "url": base}],
+            website_url=base,
+        )
+        return
+
+    mode_map = {
+        0: tr("rpc_mode_build"),
+        1: tr("rpc_mode_play"),
+        2: tr("rpc_mode_avatar"),
+        3: tr("rpc_mode_model"),
+    }
+
+    if session and session.game_mode in (2, 3):
+        details = mode_map[session.game_mode]
+        state = f"Regama • v{game_ver}"
+        rpc.set_activity(
+            details=details,
+            state=state,
+            start_timestamp=start_ts or int(time.time()),
+            large_image=REGAMA_DISCORD_LARGE_IMAGE,
+            large_text=f"Regama v{game_ver} (Linux)",
+            buttons=[{"label": "regama.xyz", "url": base}],
+            website_url=base,
+        )
+        return
+
+    if session and (session.planet_name or session.planet_id):
+        map_name = session.planet_name or f"Map #{session.planet_id}"
+        mode_label = mode_map.get(session.game_mode, tr("rpc_mode_play"))
+        buttons = []
+        if session.planet_id:
+            buttons.append({"label": tr("rpc_btn_open_game"), "url": f"{base}games/play/{session.planet_id}"})
+        buttons.append({"label": "regama.xyz", "url": base})
+
+        if session.image_url:
+            rpc.set_activity(
+                details=map_name,
+                state=mode_label,
+                start_timestamp=start_ts or int(time.time()),
+                large_image=session.image_url,
+                large_text=map_name,
+                small_image=REGAMA_DISCORD_LARGE_IMAGE,
+                small_text=f"Regama v{game_ver} • Linux",
+                buttons=buttons,
+                website_url=base,
+            )
+        else:
+            rpc.set_activity(
+                details=map_name,
+                state=mode_label,
+                start_timestamp=start_ts or int(time.time()),
+                large_image=REGAMA_DISCORD_LARGE_IMAGE,
+                large_text=f"Regama v{game_ver} • Linux",
+                buttons=buttons,
+                website_url=base,
+            )
+        return
+
+    # Initial loading state before Player.log writes WEBPARAMS / planet name
+    rpc.set_activity(
+        details=tr("rpc_playing_details"),
+        state=tr("rpc_playing_state"),
+        start_timestamp=start_ts or int(time.time()),
+        large_image=REGAMA_DISCORD_LARGE_IMAGE,
+        large_text=f"Regama v{game_ver} • Linux",
+        buttons=[{"label": "regama.xyz", "url": base}],
+        website_url=base,
+    )
+
+
 class RegamaLauncherWindow(Gtk.Window):
     """Main Regama Linux Launcher window styled faithfully after RegamaLauncher.exe."""
 
@@ -473,6 +570,12 @@ class RegamaLauncherWindow(Gtk.Window):
         self.rpc = DiscordRPC(on_log=self.logs.log)
         self._game_running = False
         self._game_start_ts: Optional[int] = None
+        self._session_info: Optional[RegamaSessionInfo] = None
+        self._session_watcher = RegamaSessionWatcher(
+            on_update=self._on_session_info_update,
+            website_url=self.config.website_url,
+            on_log=self.logs.log,
+        )
         self.runners: list[RunnerOption] = detect_runners()
         self.latest_info: Optional[LatestVersionInfo] = None
         self._proton_up_to_date = False
@@ -886,27 +989,22 @@ class RegamaLauncherWindow(Gtk.Window):
         self._refresh_status_labels()
         self._sync_discord_rpc()
 
+    def _on_session_info_update(self, info: RegamaSessionInfo) -> None:
+        self._session_info = info
+        if info.planet_name:
+            self.logs.log(f"Discord RPC: {info.planet_name}")
+        GLib.idle_add(self._sync_discord_rpc)
+
     def _sync_discord_rpc(self) -> None:
-        if not self.config.discord_rpc:
-            self.rpc.stop()
-            return
-        self.rpc.start()
         ver = get_installed_game_version() or (self.latest_info.game_version if self.latest_info else "?")
-        if self._game_running:
-            self.rpc.set_activity(
-                details=tr("rpc_playing_details"),
-                state=tr("rpc_playing_state", ver=ver),
-                start_timestamp=self._game_start_ts or int(time.time()),
-                large_text=f"Regama v{ver}",
-                website_url=self.config.website_url,
-            )
-        else:
-            self.rpc.set_activity(
-                details=tr("rpc_launcher_details"),
-                state=tr("rpc_in_launcher"),
-                large_text=f"Regama Linux Launcher v{__version__}",
-                website_url=self.config.website_url,
-            )
+        _apply_session_rpc(
+            self.rpc,
+            self.config,
+            self._session_info,
+            self._game_running,
+            self._game_start_ts,
+            ver,
+        )
 
     # ------------------------------------------------------------ Actions --
 
@@ -1173,11 +1271,15 @@ class RegamaLauncherWindow(Gtk.Window):
             self._set_progress(1.0, tr("prog_launching"))
             self._game_running = True
             self._game_start_ts = int(time.time())
+            self._session_info = None
             self._sync_discord_rpc()
+            self._session_watcher.start(launch_ts=time.time())
 
             def _on_game_exit(_code: int) -> None:
+                self._session_watcher.stop()
                 self._game_running = False
                 self._game_start_ts = None
+                self._session_info = None
                 GLib.idle_add(self._sync_discord_rpc)
 
             launch_game(self.config, launch_arg=launch_arg, on_log=self.logs.log, on_exit=_on_game_exit)
@@ -1267,6 +1369,7 @@ class RegamaLauncherWindow(Gtk.Window):
         return resp == Gtk.ResponseType.YES
 
     def _quit_cleanly(self) -> bool:
+        self._session_watcher.stop()
         self.rpc.stop()
         Gtk.main_quit()
         return False
@@ -1276,6 +1379,7 @@ class RegamaLauncherWindow(Gtk.Window):
         self.config.window_width = w
         self.config.window_height = h
         self.config.save()
+        self._session_watcher.stop()
         self.rpc.stop()
         Gtk.main_quit()
         return False
@@ -1294,13 +1398,22 @@ class ProtocolSplashWindow(Gtk.Window):
         self._switched_to_full = False
         self._game_exited = False
         self._hidden_for_rpc = False
+        self._game_start_ts: Optional[int] = None
+        self._session_info: Optional[RegamaSessionInfo] = None
+        self._session_watcher = RegamaSessionWatcher(
+            on_update=self._on_session_info_update,
+            website_url=self.config.website_url,
+            on_log=self.logs.log,
+        )
 
         if self.config.discord_rpc:
             self.rpc.start()
             self.rpc.set_activity(
                 details=tr("rpc_launcher_details"),
                 state=tr("splash_starting"),
+                large_image=REGAMA_DISCORD_LARGE_IMAGE,
                 large_text=f"Regama Linux Launcher v{__version__}",
+                buttons=[{"label": "regama.xyz", "url": self.config.website_url}],
                 website_url=self.config.website_url,
             )
 
@@ -1375,13 +1488,27 @@ class ProtocolSplashWindow(Gtk.Window):
         self.lbl_status.set_text(text)
         return False
 
+    def _on_session_info_update(self, info: RegamaSessionInfo) -> None:
+        self._session_info = info
+        ver = get_installed_game_version() or "?"
+        _apply_session_rpc(
+            self.rpc,
+            self.config,
+            self._session_info,
+            True,
+            self._game_start_ts,
+            ver,
+        )
+
     def _on_splash_close(self, _w: Gtk.Widget, _e: Gdk.Event) -> bool:
+        self._session_watcher.stop()
         self.rpc.stop()
         Gtk.main_quit()
         return False
 
     def _open_full_ui(self, _btn: Gtk.Button) -> None:
         self._switched_to_full = True
+        self._session_watcher.stop()
         self.rpc.stop()
         win = RegamaLauncherWindow(initial_uri=None)
         win.show_all()
@@ -1425,18 +1552,16 @@ class ProtocolSplashWindow(Gtk.Window):
             self.logs.log(tr("prog_launching"))
             launch_arg = build_game_launch_arg(self.uri, website_url=self.config.website_url)
 
+            self._game_start_ts = int(time.time())
+            self._session_info = None
+            ver = get_installed_game_version() or "?"
+            _apply_session_rpc(self.rpc, self.config, None, True, self._game_start_ts, ver)
             if self.config.discord_rpc:
-                ver = get_installed_game_version() or "?"
-                self.rpc.set_activity(
-                    details=tr("rpc_playing_details"),
-                    state=tr("rpc_playing_state", ver=ver),
-                    start_timestamp=int(time.time()),
-                    large_text=f"Regama v{ver}",
-                    website_url=self.config.website_url,
-                )
+                self._session_watcher.start(launch_ts=time.time())
 
             def _on_game_exit(_code: int) -> None:
                 self._game_exited = True
+                self._session_watcher.stop()
                 if self._hidden_for_rpc and not self._switched_to_full:
                     GLib.idle_add(self._shutdown_after_game)
 
@@ -1450,6 +1575,7 @@ class ProtocolSplashWindow(Gtk.Window):
             self._set_status(0.0, tr("prog_err", err=e))
 
     def _shutdown_after_game(self) -> bool:
+        self._session_watcher.stop()
         self.rpc.stop()
         Gtk.main_quit()
         return False
