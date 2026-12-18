@@ -1,37 +1,40 @@
 # Regama Linux Launcher
 
-[Regama](https://regama.xyz/) (KoGaMa Revive) için geliştirilmiş yerel Linux (GTK 3) başlatıcısı.
+**Languages:** **English** | [Türkçe](docs/README.tr.md) | [Español](docs/README.es.md) | [Polski](docs/README.pl.md) | [Русский](docs/README.ru.md)
 
-Resmi Windows `RegamaLauncher.exe` ile uyumlu şekilde çalışır: oyunu indirip günceller, tarayıcıdan gelen `regama://launch/...` bağlantılarını yakalar ve **GE-Proton (`umu-run` / Proton)** veya **Wine** ile oyunu başlatır.
+Native Linux (GTK 3) launcher for [Regama](https://regama.xyz/) (KoGaMa Revive).
 
-> **Not:** Bu proje topluluk tarafından geliştirilmiş resmi olmayan bir Linux başlatıcısıdır.
+Implements the same workflow as the official Windows `RegamaLauncher.exe`: downloads and updates the game, handles `regama://launch/...` browser protocol links, and launches the game with **GE-Proton (`umu-run` / Proton)** or **Wine**.
+
+> **Note:** This is an unofficial community-made Linux launcher for Regama.
 
 ---
 
-## Ekran Görüntüleri
+## Screenshots
 
-| Başlatıcı | Ayarlar | Kayıtlar |
+| Launcher | Settings | Logs |
 | :---: | :---: | :---: |
-| ![Başlatıcı](docs/screenshots/home.png) | ![Ayarlar](docs/screenshots/settings.png) | ![Kayıtlar](docs/screenshots/logs.png) |
+| ![Launcher](docs/screenshots/home.png) | ![Settings](docs/screenshots/settings.png) | ![Logs](docs/screenshots/logs.png) |
 
 ---
 
-## Özellikler
+## Features
 
-- **Otomatik İndirme ve Güncelleme:** `https://regama.xyz/downloads/latest` üzerinden en son `Regama.zip` sürümünü indirip `~/.local/share/regama/Game` altına kurar.
-- **Tarayıcı Protokolü (`regama://`):** `https://regama.xyz/` üzerinden bir haritada **Play** dediğinizde gelen `regama://launch/<token>` bağlantısını yakalar ve oyunu doğrudan oturumla başlatır.
-- **Akıllı Çalıştırıcı Algılama:** Sistemdeki `umu-run + GE-Proton`, Steam Proton ve `Wine` kurulumlarını otomatik algılar.
-- **Tek Tıkla GE-Proton Kurulumu:** Sistemde GE-Proton yoksa (veya güncel değilse) GitHub (`GloriousEggroll/proton-ge-custom`) üzerinden otomatik indirip `~/.local/share/regama/runners/` altına kurar. Güncel GE-Proton sistemde zaten varsa yeniden indirmez.
-- **İzole Prefix & Bakım:** Oyun için ayrı Wine/Proton prefix'i (`~/.local/share/regama/prefix`), protokol onarma, prefix sıfırlama ve canlı kayıt (log) görüntüleme.
+- **Automatic Download & Updates:** Fetches the latest `Regama.zip` from `https://regama.xyz/downloads/latest` and installs it to `~/.local/share/regama/Game`.
+- **Browser Protocol (`regama://`):** Clicking **Play** on any game at [regama.xyz](https://regama.xyz/) triggers `regama://launch/<token>` and starts the game automatically.
+- **Smart Runner Detection:** Automatically detects `umu-run + GE-Proton`, Steam Proton, and system `Wine`.
+- **One-Click GE-Proton Installer:** If GE-Proton is not installed (or outdated), downloads the latest release from GitHub (`GloriousEggroll/proton-ge-custom`) into `~/.local/share/regama/runners/`. Skips downloading if the latest GE-Proton is already installed on your system.
+- **Multilingual UI:** Built-in support for **English, Türkçe, Español, Polski, and Русский** (auto-detects your system language or switch anytime in Settings).
+- **Isolated Prefix & Maintenance:** Dedicated Wine/Proton prefix (`~/.local/share/regama/prefix`), protocol repair, prefix reset, and live logs.
 
 ---
 
-## Gereksinimler
+## Requirements
 
-- **Python 3** + **PyGObject (GTK 3)** + **requests**
-- **GE-Proton** (launcher içinden indirilebilir) veya **Wine** *(isteğe bağlı olarak `umu-launcher` önerilir)*
+- **Python 3**, **PyGObject (GTK 3)**, **requests**, and **xdg-utils**
+- **GE-Proton** (can be downloaded from inside the launcher) or **Wine** *(optional: `umu-launcher` recommended)*
 
-### Dağıtıma Göre Paket Kurulumu
+### Install Dependencies
 
 **Ubuntu / Debian / Mint:**
 ```bash
@@ -50,7 +53,7 @@ sudo dnf install python3 python3-gobject gtk3 python3-requests xdg-utils
 
 ---
 
-## Kurulum
+## Installation
 
 ```bash
 git clone https://github.com/M3R710/regama-linux.git
@@ -59,36 +62,36 @@ chmod +x install.sh
 ./install.sh
 ```
 
-`install.sh` betiği:
-1. `~/.local/bin/regama-launcher` bağlantısını oluşturur.
-2. `~/.local/share/applications/regama-launcher.desktop` uygulama kısayolunu ekler.
-3. `xdg-mime` ile `regama://` protokolünü bu başlatıcıya bağlar.
+`install.sh` will:
+1. Symlink `~/.local/bin/regama-launcher`.
+2. Install `~/.local/share/applications/regama-launcher.desktop`.
+3. Register the `regama://` URI handler via `xdg-mime`.
 
 ---
 
-## Kullanım
+## Usage
 
-- **Uygulama menüsünden:** `Regama Launcher`
-- **Terminalden:**
+- **From application menu:** `Regama Launcher`
+- **From terminal:**
   ```bash
-  regama-launcher                   # Arayüzü açar
-  regama-launcher --check           # Sistem, oyun sürümü, runner ve protokol durumunu gösterir
-  regama-launcher --update          # Arayüz açmadan oyunu indirir / günceller
-  regama-launcher --install-proton  # En son GE-Proton sürümünü indirir (zaten güncelse atlar)
+  regama-launcher                   # Open the GUI
+  regama-launcher --check           # Show game version, runners, and protocol status
+  regama-launcher --update          # Download / update the game headlessly
+  regama-launcher --install-proton  # Install latest GE-Proton (skips if already up to date)
   ```
-- **Tarayıcıdan oynama:** [regama.xyz](https://regama.xyz/) üzerinden bir oyuna tıkladığınızda tarayıcı `regama://` bağlantısını otomatik olarak launcher'a yönlendirir.
+- **From browser:** Click Play on any game at [regama.xyz](https://regama.xyz/) and allow your browser to open `Regama Launcher`.
 
 ---
 
-## Kaldırma
+## Uninstall
 
 ```bash
-./uninstall.sh          # Kısayol ve regama:// protokol kaydını kaldırır
-./uninstall.sh --purge  # Oyun dosyaları, prefix, indirilen runner ve ayarlar dahil her şeyi siler
+./uninstall.sh          # Remove desktop shortcut and regama:// protocol registration
+./uninstall.sh --purge  # Remove everything including game files, prefix, runners, and config
 ```
 
 ---
 
-## Lisans
+## License
 
-Bu proje [MIT Lisansı](LICENSE) ile lisanslanmıştır.
+Licensed under the [MIT License](LICENSE).

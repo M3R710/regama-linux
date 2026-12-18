@@ -28,6 +28,7 @@ from .config import (
     get_prefix_dir,
     get_runners_dir,
 )
+from .i18n import tr
 
 GE_PROTON_LATEST_API = "https://api.github.com/repos/GloriousEggroll/proton-ge-custom/releases/latest"
 
@@ -100,7 +101,7 @@ def detect_runners() -> List[RunnerOption]:
             options.append(
                 RunnerOption(
                     id=f"umu:{pdir}",
-                    label=f"umu-run + {pdir.name} (Önerilen)",
+                    label=f"umu-run + {pdir.name} ({tr('runner_recommended')})",
                     kind="umu",
                     binary=umu_bin,
                     proton_path=str(pdir),
@@ -121,7 +122,7 @@ def detect_runners() -> List[RunnerOption]:
         options.append(
             RunnerOption(
                 id="umu:default",
-                label="umu-run (Varsayılan Proton)",
+                label=f"umu-run ({tr('runner_default_proton')})",
                 kind="umu",
                 binary=umu_bin,
                 proton_path=None,
@@ -206,7 +207,7 @@ def fetch_latest_ge_proton(timeout: int = 20) -> ProtonRelease:
                 break
 
     if chosen is None:
-        raise RuntimeError(f"GitHub sürümünde {want_arch} için GE-Proton .tar.gz paketi bulunamadı.")
+        raise RuntimeError(tr("err_proton_no_asset", arch=want_arch))
 
     return ProtonRelease(
         tag=tag or Path(chosen["name"]).name.replace(".tar.gz", ""),
@@ -247,21 +248,21 @@ def download_and_install_ge_proton(
     log = on_log or (lambda _m: None)
     progress = on_progress or (lambda _f, _t: None)
 
-    progress(0.02, "En son GE-Proton sürümü kontrol ediliyor...")
-    log("GitHub üzerinden en son GE-Proton sürümü sorgulanıyor...")
+    progress(0.02, tr("prog_proton_checking"))
+    log(tr("log_proton_query"))
     release = fetch_latest_ge_proton()
 
     existing = find_installed_ge_proton_matching(release)
     if existing is not None:
-        log(f"Güncel {release.tag} sistemde zaten kurulu: {existing}")
-        progress(1.0, f"{release.tag} zaten kurulu.")
+        log(tr("log_proton_already", tag=release.tag, path=existing))
+        progress(1.0, tr("prog_proton_already", tag=release.tag))
         return ProtonInstallResult(path=existing, tag=release.tag, already_installed=True)
 
     runners_dir = get_runners_dir()
 
     size_mb = release.size_bytes / (1024 * 1024) if release.size_bytes else 0
-    log(f"İndiriliyor: {release.asset_name} ({size_mb:.1f} MB)")
-    progress(0.05, f"{release.tag} indiriliyor...")
+    log(tr("log_proton_downloading", asset=release.asset_name, mb=size_mb))
+    progress(0.05, tr("prog_proton_downloading", tag=release.tag))
 
     tmp_dir = Path(tempfile.mkdtemp(prefix="regama-proton-"))
     archive_path = tmp_dir / release.asset_name
@@ -283,7 +284,7 @@ def download_and_install_ge_proton(
             with open(archive_path, "wb") as f:
                 for chunk in resp.iter_content(chunk_size=512 * 1024):
                     if cancel_check and cancel_check():
-                        raise RuntimeError("GE-Proton indirmesi iptal edildi.")
+                        raise RuntimeError(tr("err_proton_cancelled"))
                     if not chunk:
                         continue
                     f.write(chunk)
@@ -297,12 +298,12 @@ def download_and_install_ge_proton(
                         if total > 0:
                             tot_mb = total / (1024 * 1024)
                             frac = 0.05 + min(0.75, (downloaded / total) * 0.75)
-                            progress(frac, f"GE-Proton indiriliyor: {dl_mb:.1f} / {tot_mb:.1f} MB ({speed_mb:.1f} MB/s)")
+                            progress(frac, tr("prog_proton_dl_mb", dl=dl_mb, tot=tot_mb, speed=speed_mb))
                         else:
-                            progress(0.4, f"GE-Proton indiriliyor: {dl_mb:.1f} MB ({speed_mb:.1f} MB/s)")
+                            progress(0.4, tr("prog_proton_dl_unknown", dl=dl_mb, speed=speed_mb))
 
-        log("GE-Proton arşivi çıkarılıyor (bu işlem birkaç saniye sürebilir)...")
-        progress(0.82, "GE-Proton çıkarılıyor...")
+        log(tr("log_proton_extracting"))
+        progress(0.82, tr("prog_proton_extracting"))
         extract_dir.mkdir(parents=True, exist_ok=True)
 
         with tarfile.open(archive_path, "r:gz") as tf:
@@ -311,14 +312,14 @@ def download_and_install_ge_proton(
             base_resolved = extract_dir.resolve()
             for idx, member in enumerate(members, start=1):
                 if cancel_check and cancel_check():
-                    raise RuntimeError("GE-Proton çıkarma işlemi iptal edildi.")
+                    raise RuntimeError(tr("err_proton_extract_cancelled"))
                 dest = (extract_dir / member.name).resolve()
                 if not str(dest).startswith(str(base_resolved)):
-                    raise ValueError(f"Güvenli olmayan arşiv yolu: {member.name}")
+                    raise ValueError(f"Unsafe archive path: {member.name}")
                 tf.extract(member, extract_dir)
                 if idx % 200 == 0 or idx == total_m:
                     frac = 0.82 + (idx / total_m) * 0.15
-                    progress(frac, f"GE-Proton çıkarılıyor ({int(idx * 100 / total_m)}%)...")
+                    progress(frac, tr("prog_proton_extracting_pct", pct=int(idx * 100 / total_m)))
 
         # Locate extracted root directory containing 'proton' script
         extracted_proton_dir = None
@@ -328,15 +329,15 @@ def download_and_install_ge_proton(
                 break
 
         if extracted_proton_dir is None:
-            raise RuntimeError("Çıkarılan GE-Proton arşivinde 'proton' dosyası bulunamadı.")
+            raise RuntimeError(tr("err_proton_missing_script"))
 
         target_dir = runners_dir / extracted_proton_dir.name
         if target_dir.exists():
             shutil.rmtree(target_dir)
         shutil.move(str(extracted_proton_dir), str(target_dir))
 
-        log(f"GE-Proton başarıyla kuruldu: {target_dir}")
-        progress(1.0, f"{target_dir.name} kuruldu!")
+        log(tr("log_proton_installed", path=target_dir))
+        progress(1.0, tr("prog_proton_installed", name=target_dir.name))
         return ProtonInstallResult(path=target_dir, tag=release.tag, already_installed=False)
     finally:
         shutil.rmtree(tmp_dir, ignore_errors=True)
@@ -352,9 +353,7 @@ def resolve_runner(config: LauncherConfig, available: Optional[List[RunnerOption
     if runners:
         return runners[0]
 
-    raise RuntimeError(
-        "Wine veya GE-Proton bulunamadı! Lütfen 'GE-Proton İndir' butonuna tıklayın."
-    )
+    raise RuntimeError(tr("err_no_runner"))
 
 
 def kill_running_regama_sessions(on_log: Optional[Callable[[str], None]] = None) -> int:
@@ -377,7 +376,7 @@ def kill_running_regama_sessions(on_log: Optional[Callable[[str], None]] = None)
         except (ProcessLookupError, PermissionError):
             pass
     if killed:
-        log(f"{killed} adet çalışan Regama oturumu kapatıldı.")
+        log(tr("log_killed_sessions", count=killed))
     return killed
 
 
@@ -470,7 +469,7 @@ def launch_game(
                                 log(f"[Game] {clean}")
                 except OSError:
                     pass
-                log(f"Regama.exe sonlandı (çıkış kodu: {code}).")
+                log(tr("log_game_exited", code=code))
                 if on_exit:
                     on_exit(code)
                 break

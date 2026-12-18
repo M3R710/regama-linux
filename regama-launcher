@@ -20,6 +20,7 @@ from regama_launcher.api import (
     is_game_installed,
 )
 from regama_launcher.config import LauncherConfig
+from regama_launcher.i18n import set_language
 from regama_launcher.protocol import (
     build_game_launch_arg,
     check_protocol_registration,
@@ -118,6 +119,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--version", action="version", version=f"%(prog)s {__version__}")
 
     args = parser.parse_args(argv)
+    set_language(LauncherConfig.load().language)
 
     if args.check:
         return cmd_check()

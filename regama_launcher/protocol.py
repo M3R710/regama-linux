@@ -11,6 +11,7 @@ from typing import Optional
 
 from . import APP_NAME, WEBSITE_URL
 from .config import get_assets_dir, get_project_root
+from .i18n import tr
 
 DESKTOP_FILENAME = "regama-launcher.desktop"
 MIME_SCHEME = "x-scheme-handler/regama"
@@ -99,9 +100,9 @@ def install_desktop_integration() -> tuple[Path, str]:
             text=True,
         )
         if res.returncode == 0:
-            notes.append("xdg-mime kaydı tamamlandı")
+            notes.append(tr("proto_xdg_done"))
         else:
-            notes.append(f"xdg-mime uyarısı: {res.stderr.strip()}")
+            notes.append(tr("proto_xdg_warn", err=res.stderr.strip()))
 
     if shutil.which("update-desktop-database"):
         subprocess.run(
@@ -109,9 +110,9 @@ def install_desktop_integration() -> tuple[Path, str]:
             capture_output=True,
             text=True,
         )
-        notes.append("desktop veritabanı güncellendi")
+        notes.append(tr("proto_db_updated"))
 
-    return desktop_path, ", ".join(notes) if notes else "kısayol oluşturuldu"
+    return desktop_path, ", ".join(notes) if notes else tr("proto_shortcut_created")
 
 
 def uninstall_desktop_integration() -> None:
@@ -133,7 +134,7 @@ def check_protocol_registration() -> tuple[bool, str]:
     """Return (is_registered, details)."""
     desktop_path = get_desktop_file_path()
     if not desktop_path.is_file():
-        return False, "Desktop dosyası kurulu değil"
+        return False, tr("proto_no_desktop")
 
     if shutil.which("xdg-mime"):
         res = subprocess.run(
@@ -143,11 +144,10 @@ def check_protocol_registration() -> tuple[bool, str]:
         )
         handler = res.stdout.strip()
         if handler == DESKTOP_FILENAME:
-            # Also check Exec points to our existing launcher
             text = desktop_path.read_text(encoding="utf-8", errors="ignore")
             if str(get_launcher_executable_path()) in text:
-                return True, f"Kayıtlı ({DESKTOP_FILENAME})"
-            return False, "Desktop dosyası farklı bir konumu gösteriyor (Onarılabilir)"
-        return False, f"Farklı/boş handler: '{handler or 'yok'}'"
+                return True, tr("proto_registered", desktop=DESKTOP_FILENAME)
+            return False, tr("proto_wrong_path")
+        return False, tr("proto_wrong_handler", handler=handler or tr("proto_none"))
 
-    return True, "Desktop dosyası mevcut (xdg-mime bulunamadı)"
+    return True, tr("proto_no_xdg")

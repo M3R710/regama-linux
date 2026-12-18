@@ -33,6 +33,7 @@ from .config import (
     get_logs_dir,
     get_prefix_dir,
 )
+from .i18n import SUPPORTED_LANGUAGES, set_language, tr
 from .protocol import (
     build_game_launch_arg,
     check_protocol_registration,
@@ -74,13 +75,6 @@ window.regama-window {
     border-radius: 6px;
     color: #222222;
     padding: 12px 14px;
-}
-
-.regama-inset-nopad {
-    background-color: #ffffff;
-    border: 1px solid #c4c6cc;
-    border-radius: 6px;
-    color: #222222;
 }
 
 .regama-tab-bar {
@@ -146,7 +140,7 @@ button.regama-btn-play {
     color: #ffffff;
     border: 1px solid #244a72;
     border-radius: 6px;
-    padding: 9px 16px;
+    padding: 9px 14px;
     font-weight: 700;
     font-size: 13px;
     box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.25);
@@ -176,7 +170,7 @@ button.regama-btn-green {
     color: #ffffff;
     border: 1px solid #398439;
     border-radius: 6px;
-    padding: 9px 16px;
+    padding: 9px 14px;
     font-weight: 700;
     font-size: 13px;
     box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.25);
@@ -191,7 +185,7 @@ button.regama-btn-default {
     color: #222222;
     border: 1px solid #b8b8bc;
     border-radius: 6px;
-    padding: 7px 13px;
+    padding: 7px 12px;
     font-weight: 600;
     font-size: 12px;
 }
@@ -206,7 +200,7 @@ button.regama-btn-danger {
     color: #ffffff;
     border: 1px solid #a02622;
     border-radius: 6px;
-    padding: 7px 13px;
+    padding: 7px 12px;
     font-weight: 600;
     font-size: 12px;
 }
@@ -388,7 +382,7 @@ class LogSink:
         ensure_directories()
         self.log_file = get_logs_dir() / "launcher.log"
         self._views: list[tuple[Gtk.TextView, Gtk.TextBuffer, bool]] = []
-        self._history: list[tuple[str, str]] = []  # (plain_msg, timestamped_line)
+        self._history: list[tuple[str, str]] = []
         self._lock = threading.Lock()
 
     def attach(self, textview: Gtk.TextView, plain: bool = False) -> None:
@@ -415,7 +409,6 @@ class LogSink:
 
     def _append_ui(self, plain_msg: str, ts_line: str) -> bool:
         for tv, buf, is_plain in self._views:
-            # Skip verbose [Game] lines in the compact home status feed
             if is_plain and plain_msg.startswith("[Game]"):
                 continue
             text = plain_msg if is_plain else ts_line
@@ -443,11 +436,6 @@ def _wrap_regama_shell(
     logo_height: int = 148,
     panel_top_margin: int = 76,
 ) -> Gtk.Widget:
-    """
-    Build the signature RegamaLauncher.exe visual shell:
-    Deep Regama blue background (#306194), light-gray rounded panel (#f1f0f1)
-    with gray 2px border, and the jagged REGAMA logo overlapping the top edge.
-    """
     overlay = Gtk.Overlay()
 
     panel = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=0)
@@ -477,17 +465,20 @@ class RegamaLauncherWindow(Gtk.Window):
     def __init__(self, initial_uri: Optional[str] = None) -> None:
         super().__init__(title=APP_NAME)
         self.config = LauncherConfig.load()
+        set_language(self.config.language)
+
         self.logs = LogSink()
         self.runners: list[RunnerOption] = detect_runners()
         self.latest_info: Optional[LatestVersionInfo] = None
         self._proton_up_to_date = False
         self._busy = False
         self._cancel_requested = False
+        self._updating_combos = False
         self._initial_uri = initial_uri
 
         self.get_style_context().add_class("regama-window")
-        self.set_default_size(max(760, self.config.window_width), max(560, self.config.window_height))
-        self.set_size_request(740, 540)
+        self.set_default_size(max(800, self.config.window_width), max(580, self.config.window_height))
+        self.set_size_request(780, 560)
         self.set_position(Gtk.WindowPosition.CENTER)
         self.set_wmclass("regama-launcher", "regama-launcher")
 
@@ -496,9 +487,10 @@ class RegamaLauncherWindow(Gtk.Window):
             self.set_icon(icon_pb)
 
         self._build_ui()
+        self._apply_translations()
         self.connect("delete-event", self._on_close)
 
-        self.logs.log(f"{APP_NAME} Linux v{__version__} hazır.")
+        self.logs.log(tr("log_ready", app=APP_NAME, version=__version__))
         self._refresh_status_labels()
         self._check_updates_async(then_launch_uri=initial_uri)
 
@@ -508,10 +500,9 @@ class RegamaLauncherWindow(Gtk.Window):
         panel_body = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=10)
         panel_body.set_margin_start(18)
         panel_body.set_margin_end(18)
-        panel_body.set_margin_top(78)  # Clear breathing room below overlapping REGAMA logo
+        panel_body.set_margin_top(78)
         panel_body.set_margin_bottom(14)
 
-        # Compact tab bar right under the logo overlap
         nav_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
         self.stack = Gtk.Stack()
         self.stack.set_transition_type(Gtk.StackTransitionType.NONE)
@@ -527,30 +518,48 @@ class RegamaLauncherWindow(Gtk.Window):
 
         panel_body.pack_start(nav_row, False, False, 0)
 
-        self.stack.add_titled(self._build_home_tab(), "home", "Başlatıcı")
-        self.stack.add_titled(self._build_settings_tab(), "settings", "Ayarlar")
-        self.stack.add_titled(self._build_logs_tab(), "logs", "Kayıtlar")
+        self.tab_home_widget = self._build_home_tab()
+        self.tab_settings_widget = self._build_settings_tab()
+        self.tab_logs_widget = self._build_logs_tab()
+
+        self.stack.add_titled(self.tab_home_widget, "home", tr("tab_home"))
+        self.stack.add_titled(self.tab_settings_widget, "settings", tr("tab_settings"))
+        self.stack.add_titled(self.tab_logs_widget, "logs", tr("tab_logs"))
 
         panel_body.pack_start(self.stack, True, True, 0)
 
         shell = _wrap_regama_shell(panel_body, logo_width=320, logo_height=134, panel_top_margin=72)
         self.add(shell)
 
+    def _make_mascot_column(self, filename: str, max_w: int, max_h: int) -> tuple[Gtk.Widget, Gtk.Label]:
+        col = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
+        col.set_size_request(164, -1)
+        col.set_valign(Gtk.Align.CENTER)
+
+        pb = _load_pixbuf(filename, max_w, max_h)
+        if pb:
+            img = Gtk.Image.new_from_pixbuf(pb)
+            img.set_halign(Gtk.Align.CENTER)
+            col.pack_start(img, False, False, 6)
+
+        lbl = Gtk.Label(label="")
+        lbl.set_justify(Gtk.Justification.CENTER)
+        lbl.set_line_wrap(True)
+        lbl.set_max_width_chars(20)
+        lbl.get_style_context().add_class("sub-text")
+        col.pack_start(lbl, False, False, 0)
+        return col, lbl
+
     def _build_home_tab(self) -> Gtk.Widget:
-        # Matches official MainForm layout:
-        # Left: white inset box (panel2) with status info, activity feed, actions, progress bar
-        # Right: Blockboy standing on the #f1f0f1 panel + compact status indicators below him
         hbox = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=16)
 
-        # --- Left white inset box ---
         left_inset = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=10)
         left_inset.get_style_context().add_class("regama-inset")
 
-        # Compact status summary rows
         info_grid = Gtk.Grid(column_spacing=12, row_spacing=5)
 
-        def _info_row(row_idx: int, key_txt: str) -> Gtk.Label:
-            k = Gtk.Label(label=key_txt)
+        def _info_row(row_idx: int) -> tuple[Gtk.Label, Gtk.Label]:
+            k = Gtk.Label(label="")
             k.set_xalign(0)
             k.get_style_context().add_class("sub-text")
             v = Gtk.Label(label="...")
@@ -560,19 +569,19 @@ class RegamaLauncherWindow(Gtk.Window):
             v.get_style_context().add_class("field-label")
             info_grid.attach(k, 0, row_idx, 1, 1)
             info_grid.attach(v, 1, row_idx, 1, 1)
-            return v
+            return k, v
 
-        self.lbl_game_status = _info_row(0, "Oyun sürümü:")
-        self.lbl_runner_status = _info_row(1, "Çalıştırıcı:")
-        self.lbl_proto_status = _info_row(2, "Protokol:")
+        self.lbl_k_game, self.lbl_game_status = _info_row(0)
+        self.lbl_k_runner, self.lbl_runner_status = _info_row(1)
+        self.lbl_k_proto, self.lbl_proto_status = _info_row(2)
 
-        self.btn_install_proton_home = Gtk.Button(label="GE-Proton İndir")
+        self.btn_install_proton_home = Gtk.Button(label="")
         self.btn_install_proton_home.get_style_context().add_class("regama-btn-play")
         self.btn_install_proton_home.connect("clicked", self._on_install_ge_proton)
         self.btn_install_proton_home.set_no_show_all(True)
         info_grid.attach(self.btn_install_proton_home, 2, 1, 1, 1)
 
-        self.btn_fix_proto = Gtk.Button(label="Kaydet")
+        self.btn_fix_proto = Gtk.Button(label="")
         self.btn_fix_proto.get_style_context().add_class("regama-btn-default")
         self.btn_fix_proto.connect("clicked", self._on_install_protocol)
         info_grid.attach(self.btn_fix_proto, 2, 2, 1, 1)
@@ -580,7 +589,6 @@ class RegamaLauncherWindow(Gtk.Window):
         left_inset.pack_start(info_grid, False, False, 0)
         left_inset.pack_start(Gtk.Separator(orientation=Gtk.Orientation.HORIZONTAL), False, False, 2)
 
-        # Classic launcher status feed (just like official flowLayoutPanel1)
         feed_scroll = Gtk.ScrolledWindow()
         feed_scroll.set_policy(Gtk.PolicyType.AUTOMATIC, Gtk.PolicyType.AUTOMATIC)
         self.feed_view = Gtk.TextView()
@@ -592,9 +600,8 @@ class RegamaLauncherWindow(Gtk.Window):
         self.logs.attach(self.feed_view, plain=True)
         left_inset.pack_start(feed_scroll, True, True, 0)
 
-        # Progress bar + status line
         prog_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=4)
-        self.lbl_progress = Gtk.Label(label="Hazır.")
+        self.lbl_progress = Gtk.Label(label="")
         self.lbl_progress.set_xalign(0)
         self.lbl_progress.get_style_context().add_class("sub-text")
         self.progressbar = Gtk.ProgressBar()
@@ -603,34 +610,32 @@ class RegamaLauncherWindow(Gtk.Window):
         prog_box.pack_start(self.progressbar, False, False, 0)
         left_inset.pack_start(prog_box, False, False, 0)
 
-        # Manual regama:// URI expander
-        expander = Gtk.Expander(label="regama:// bağlantısı ile başlat")
+        self.exp_manual_uri = Gtk.Expander(label="")
         uri_box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
         uri_box.set_margin_top(6)
         self.entry_manual_uri = Gtk.Entry()
         self.entry_manual_uri.set_placeholder_text("regama://launch/...")
-        btn_manual_go = Gtk.Button(label="Başlat")
-        btn_manual_go.get_style_context().add_class("regama-btn-default")
-        btn_manual_go.connect("clicked", self._on_launch_manual_uri)
+        self.btn_manual_go = Gtk.Button(label="")
+        self.btn_manual_go.get_style_context().add_class("regama-btn-default")
+        self.btn_manual_go.connect("clicked", self._on_launch_manual_uri)
         uri_box.pack_start(self.entry_manual_uri, True, True, 0)
-        uri_box.pack_start(btn_manual_go, False, False, 0)
-        expander.add(uri_box)
-        left_inset.pack_start(expander, False, False, 0)
+        uri_box.pack_start(self.btn_manual_go, False, False, 0)
+        self.exp_manual_uri.add(uri_box)
+        left_inset.pack_start(self.exp_manual_uri, False, False, 0)
 
-        # Action buttons row
         btn_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
 
-        self.btn_open_site = Gtk.Button(label="Regama Sitesini Aç")
+        self.btn_open_site = Gtk.Button(label="")
         self.btn_open_site.get_style_context().add_class("regama-btn-play")
         self.btn_open_site.connect("clicked", self._on_open_website)
         btn_row.pack_start(self.btn_open_site, True, True, 0)
 
-        self.btn_install_update = Gtk.Button(label="Oyunu İndir")
+        self.btn_install_update = Gtk.Button(label="")
         self.btn_install_update.get_style_context().add_class("regama-btn-green")
         self.btn_install_update.connect("clicked", self._on_install_or_update)
         btn_row.pack_start(self.btn_install_update, True, True, 0)
 
-        self.btn_cancel = Gtk.Button(label="İptal")
+        self.btn_cancel = Gtk.Button(label="")
         self.btn_cancel.get_style_context().add_class("regama-btn-danger")
         self.btn_cancel.connect("clicked", self._on_cancel_download)
         self.btn_cancel.set_no_show_all(True)
@@ -640,57 +645,28 @@ class RegamaLauncherWindow(Gtk.Window):
         left_inset.pack_start(btn_row, False, False, 0)
 
         hbox.pack_start(left_inset, True, True, 0)
-        hbox.pack_end(
-            self._make_mascot_column(
-                "blockboy.png",
-                "Oyunu oynamak için regama.xyz üzerinden bir haritaya tıklaman yeterli.",
-                148,
-                204,
-            ),
-            False,
-            False,
-            0,
-        )
+        col, self.lbl_mascot_home = self._make_mascot_column("blockboy.png", 148, 204)
+        hbox.pack_end(col, False, False, 0)
         return hbox
-
-    def _make_mascot_column(self, filename: str, caption: str, max_w: int, max_h: int) -> Gtk.Widget:
-        col = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
-        col.set_size_request(164, -1)
-        col.set_valign(Gtk.Align.CENTER)
-
-        pb = _load_pixbuf(filename, max_w, max_h)
-        if pb:
-            img = Gtk.Image.new_from_pixbuf(pb)
-            img.set_halign(Gtk.Align.CENTER)
-            col.pack_start(img, False, False, 6)
-
-        lbl = Gtk.Label(label=caption)
-        lbl.set_justify(Gtk.Justification.CENTER)
-        lbl.set_line_wrap(True)
-        lbl.set_max_width_chars(20)
-        lbl.get_style_context().add_class("sub-text")
-        col.pack_start(lbl, False, False, 0)
-        return col
 
     def _build_settings_tab(self) -> Gtk.Widget:
         hbox = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=16)
 
-        box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=10)
+        box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=9)
         box.get_style_context().add_class("regama-inset")
 
         # Runner selection
-        h1 = Gtk.Label(label="Çalıştırıcı (Wine / Proton)")
-        h1.set_xalign(0)
-        h1.get_style_context().add_class("section-heading")
-        box.pack_start(h1, False, False, 0)
+        self.lbl_sec_runner = Gtk.Label(label="")
+        self.lbl_sec_runner.set_xalign(0)
+        self.lbl_sec_runner.get_style_context().add_class("section-heading")
+        box.pack_start(self.lbl_sec_runner, False, False, 0)
 
         runner_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
         self.combo_runner = Gtk.ComboBoxText()
         self.combo_runner.set_hexpand(True)
-        self._populate_runner_combo()
         self.combo_runner.connect("changed", self._on_setting_changed)
 
-        self.btn_install_proton_settings = Gtk.Button(label="GE-Proton İndir")
+        self.btn_install_proton_settings = Gtk.Button(label="")
         self.btn_install_proton_settings.get_style_context().add_class("regama-btn-play")
         self.btn_install_proton_settings.connect("clicked", self._on_install_ge_proton)
 
@@ -700,21 +676,34 @@ class RegamaLauncherWindow(Gtk.Window):
 
         box.pack_start(Gtk.Separator(orientation=Gtk.Orientation.HORIZONTAL), False, False, 2)
 
-        # General behavior
-        h2 = Gtk.Label(label="Genel")
-        h2.set_xalign(0)
-        h2.get_style_context().add_class("section-heading")
-        box.pack_start(h2, False, False, 0)
+        # General behavior + Language
+        self.lbl_sec_general = Gtk.Label(label="")
+        self.lbl_sec_general.set_xalign(0)
+        self.lbl_sec_general.get_style_context().add_class("section-heading")
+        box.pack_start(self.lbl_sec_general, False, False, 0)
 
-        self.chk_auto_update = Gtk.CheckButton(label="Başlatmadan önce güncellemeleri otomatik kontrol et")
+        lang_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=10)
+        self.lbl_language = Gtk.Label(label="")
+        self.lbl_language.set_xalign(0)
+        self.lbl_language.get_style_context().add_class("field-label")
+
+        self.combo_language = Gtk.ComboBoxText()
+        self.combo_language.set_hexpand(True)
+        self.combo_language.connect("changed", self._on_language_changed)
+
+        lang_row.pack_start(self.lbl_language, False, False, 0)
+        lang_row.pack_start(self.combo_language, True, True, 0)
+        box.pack_start(lang_row, False, False, 0)
+
+        self.chk_auto_update = Gtk.CheckButton(label="")
         self.chk_auto_update.set_active(self.config.auto_update)
         self.chk_auto_update.connect("toggled", self._on_setting_changed)
 
-        self.chk_close_sessions = Gtk.CheckButton(label="Yeni oturum açılırken çalışan eski Regama.exe süreçlerini kapat")
+        self.chk_close_sessions = Gtk.CheckButton(label="")
         self.chk_close_sessions.set_active(self.config.close_existing_sessions)
         self.chk_close_sessions.connect("toggled", self._on_setting_changed)
 
-        self.chk_close_proto = Gtk.CheckButton(label="Tarayıcıdan (regama://) oyun başlatılınca pencereyi kapat")
+        self.chk_close_proto = Gtk.CheckButton(label="")
         self.chk_close_proto.set_active(self.config.close_after_protocol_launch)
         self.chk_close_proto.connect("toggled", self._on_setting_changed)
 
@@ -724,49 +713,40 @@ class RegamaLauncherWindow(Gtk.Window):
         box.pack_start(Gtk.Separator(orientation=Gtk.Orientation.HORIZONTAL), False, False, 2)
 
         # Maintenance
-        h3 = Gtk.Label(label="Dosyalar ve Bakım")
-        h3.set_xalign(0)
-        h3.get_style_context().add_class("section-heading")
-        box.pack_start(h3, False, False, 0)
+        self.lbl_sec_maintenance = Gtk.Label(label="")
+        self.lbl_sec_maintenance.set_xalign(0)
+        self.lbl_sec_maintenance.get_style_context().add_class("section-heading")
+        box.pack_start(self.lbl_sec_maintenance, False, False, 0)
 
         m_row1 = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
-        btn_proto = Gtk.Button(label="regama:// Protokolünü Onar")
-        btn_proto.get_style_context().add_class("regama-btn-default")
-        btn_proto.connect("clicked", self._on_install_protocol)
+        self.btn_proto_maint = Gtk.Button(label="")
+        self.btn_proto_maint.get_style_context().add_class("regama-btn-default")
+        self.btn_proto_maint.connect("clicked", self._on_install_protocol)
 
-        btn_open_game = Gtk.Button(label="Oyun Klasörü")
-        btn_open_game.get_style_context().add_class("regama-btn-default")
-        btn_open_game.connect("clicked", lambda _w: _open_path_or_url(str(get_game_dir())))
+        self.btn_open_game = Gtk.Button(label="")
+        self.btn_open_game.get_style_context().add_class("regama-btn-default")
+        self.btn_open_game.connect("clicked", lambda _w: _open_path_or_url(str(get_game_dir())))
 
-        m_row1.pack_start(btn_proto, True, True, 0)
-        m_row1.pack_start(btn_open_game, True, True, 0)
+        m_row1.pack_start(self.btn_proto_maint, True, True, 0)
+        m_row1.pack_start(self.btn_open_game, True, True, 0)
         box.pack_start(m_row1, False, False, 0)
 
         m_row2 = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
-        btn_reset_prefix = Gtk.Button(label="Prefix'i Sıfırla")
-        btn_reset_prefix.get_style_context().add_class("regama-btn-danger")
-        btn_reset_prefix.connect("clicked", self._on_reset_prefix)
+        self.btn_reset_prefix = Gtk.Button(label="")
+        self.btn_reset_prefix.get_style_context().add_class("regama-btn-danger")
+        self.btn_reset_prefix.connect("clicked", self._on_reset_prefix)
 
-        btn_remove_game = Gtk.Button(label="Oyunu Kaldır")
-        btn_remove_game.get_style_context().add_class("regama-btn-danger")
-        btn_remove_game.connect("clicked", self._on_remove_game)
+        self.btn_remove_game = Gtk.Button(label="")
+        self.btn_remove_game.get_style_context().add_class("regama-btn-danger")
+        self.btn_remove_game.connect("clicked", self._on_remove_game)
 
-        m_row2.pack_start(btn_reset_prefix, True, True, 0)
-        m_row2.pack_start(btn_remove_game, True, True, 0)
+        m_row2.pack_start(self.btn_reset_prefix, True, True, 0)
+        m_row2.pack_start(self.btn_remove_game, True, True, 0)
         box.pack_start(m_row2, False, False, 0)
 
         hbox.pack_start(box, True, True, 0)
-        hbox.pack_end(
-            self._make_mascot_column(
-                "blockboy_settings.png",
-                "Çalıştırıcı ve bakım ayarlarını buradan yönetebilirsin.",
-                160,
-                195,
-            ),
-            False,
-            False,
-            0,
-        )
+        col, self.lbl_mascot_settings = self._make_mascot_column("blockboy_settings.png", 160, 195)
+        hbox.pack_end(col, False, False, 0)
         return hbox
 
     def _build_logs_tab(self) -> Gtk.Widget:
@@ -776,26 +756,26 @@ class RegamaLauncherWindow(Gtk.Window):
         frame.get_style_context().add_class("regama-inset")
 
         toolbar = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
-        lbl = Gtk.Label(label="Launcher ve Wine / Proton Çıktısı")
-        lbl.set_xalign(0)
-        lbl.get_style_context().add_class("section-heading")
-        toolbar.pack_start(lbl, True, True, 0)
+        self.lbl_sec_logs = Gtk.Label(label="")
+        self.lbl_sec_logs.set_xalign(0)
+        self.lbl_sec_logs.get_style_context().add_class("section-heading")
+        toolbar.pack_start(self.lbl_sec_logs, True, True, 0)
 
-        btn_copy = Gtk.Button(label="Kopyala")
-        btn_copy.get_style_context().add_class("regama-btn-default")
-        btn_copy.connect("clicked", self._on_copy_logs)
+        self.btn_copy_logs = Gtk.Button(label="")
+        self.btn_copy_logs.get_style_context().add_class("regama-btn-default")
+        self.btn_copy_logs.connect("clicked", self._on_copy_logs)
 
-        btn_clear = Gtk.Button(label="Temizle")
-        btn_clear.get_style_context().add_class("regama-btn-default")
-        btn_clear.connect("clicked", lambda _w: self.logs.clear())
+        self.btn_clear_logs = Gtk.Button(label="")
+        self.btn_clear_logs.get_style_context().add_class("regama-btn-default")
+        self.btn_clear_logs.connect("clicked", lambda _w: self.logs.clear())
 
-        btn_dir = Gtk.Button(label="Log Klasörü")
-        btn_dir.get_style_context().add_class("regama-btn-default")
-        btn_dir.connect("clicked", lambda _w: _open_path_or_url(str(get_logs_dir())))
+        self.btn_dir_logs = Gtk.Button(label="")
+        self.btn_dir_logs.get_style_context().add_class("regama-btn-default")
+        self.btn_dir_logs.connect("clicked", lambda _w: _open_path_or_url(str(get_logs_dir())))
 
-        toolbar.pack_end(btn_dir, False, False, 0)
-        toolbar.pack_end(btn_clear, False, False, 0)
-        toolbar.pack_end(btn_copy, False, False, 0)
+        toolbar.pack_end(self.btn_dir_logs, False, False, 0)
+        toolbar.pack_end(self.btn_clear_logs, False, False, 0)
+        toolbar.pack_end(self.btn_copy_logs, False, False, 0)
         frame.pack_start(toolbar, False, False, 0)
 
         scroll = Gtk.ScrolledWindow()
@@ -811,28 +791,85 @@ class RegamaLauncherWindow(Gtk.Window):
         frame.pack_start(scroll, True, True, 0)
 
         hbox.pack_start(frame, True, True, 0)
-        hbox.pack_end(
-            self._make_mascot_column(
-                "blockboy_logs.png",
-                "Bir sorun olursa kayıtları kopyalayıp inceleyebilirsin.",
-                148,
-                210,
-            ),
-            False,
-            False,
-            0,
-        )
+        col, self.lbl_mascot_logs = self._make_mascot_column("blockboy_logs.png", 148, 210)
+        hbox.pack_end(col, False, False, 0)
         return hbox
 
-    # ------------------------------------------------------------ Actions --
+    # ------------------------------------------------------------ i18n --
+
+    def _populate_language_combo(self) -> None:
+        self._updating_combos = True
+        try:
+            self.combo_language.remove_all()
+            for code, native_label in SUPPORTED_LANGUAGES:
+                label = tr("lang_auto") if code == "auto" else native_label
+                self.combo_language.append(code, label)
+            if not self.combo_language.set_active_id(self.config.language):
+                self.combo_language.set_active_id("auto")
+        finally:
+            self._updating_combos = False
 
     def _populate_runner_combo(self) -> None:
-        self.combo_runner.remove_all()
-        self.combo_runner.append("auto", "Otomatik (Önerilen)")
-        for r in self.runners:
-            self.combo_runner.append(r.id, r.label)
-        if not self.combo_runner.set_active_id(self.config.runner_id):
-            self.combo_runner.set_active_id("auto")
+        self._updating_combos = True
+        try:
+            self.combo_runner.remove_all()
+            self.combo_runner.append("auto", tr("runner_auto"))
+            for r in self.runners:
+                self.combo_runner.append(r.id, r.label)
+            if not self.combo_runner.set_active_id(self.config.runner_id):
+                self.combo_runner.set_active_id("auto")
+        finally:
+            self._updating_combos = False
+
+    def _apply_translations(self) -> None:
+        # Stack tab titles
+        self.stack.child_set_property(self.tab_home_widget, "title", tr("tab_home"))
+        self.stack.child_set_property(self.tab_settings_widget, "title", tr("tab_settings"))
+        self.stack.child_set_property(self.tab_logs_widget, "title", tr("tab_logs"))
+
+        self.lbl_top_version.set_text(tr("top_version", version=__version__))
+
+        # Home tab static labels
+        self.lbl_k_game.set_text(tr("lbl_game_version"))
+        self.lbl_k_runner.set_text(tr("lbl_runner"))
+        self.lbl_k_proto.set_text(tr("lbl_protocol"))
+        self.btn_install_proton_home.set_label(tr("btn_install_proton"))
+        self.exp_manual_uri.set_label(tr("exp_manual_uri"))
+        self.btn_manual_go.set_label(tr("btn_launch"))
+        self.btn_open_site.set_label(tr("btn_open_site"))
+        self.btn_cancel.set_label(tr("btn_cancel"))
+        if not self._busy:
+            self.lbl_progress.set_text(tr("status_ready"))
+        self.lbl_mascot_home.set_text(tr("mascot_home"))
+
+        # Settings tab static labels
+        self.lbl_sec_runner.set_text(tr("sec_runner"))
+        self.lbl_sec_general.set_text(tr("sec_general"))
+        self.lbl_language.set_text(tr("lbl_language"))
+        self.chk_auto_update.set_label(tr("chk_auto_update"))
+        self.chk_close_sessions.set_label(tr("chk_close_sessions"))
+        self.chk_close_proto.set_label(tr("chk_close_proto"))
+        self.lbl_sec_maintenance.set_text(tr("sec_maintenance"))
+        self.btn_proto_maint.set_label(tr("btn_repair_proto_full"))
+        self.btn_open_game.set_label(tr("btn_game_folder"))
+        self.btn_reset_prefix.set_label(tr("btn_reset_prefix"))
+        self.btn_remove_game.set_label(tr("btn_remove_game"))
+        self.lbl_mascot_settings.set_text(tr("mascot_settings"))
+
+        # Logs tab static labels
+        self.lbl_sec_logs.set_text(tr("sec_logs"))
+        self.btn_copy_logs.set_label(tr("btn_copy"))
+        self.btn_clear_logs.set_label(tr("btn_clear"))
+        self.btn_dir_logs.set_label(tr("btn_log_folder"))
+        self.lbl_mascot_logs.set_text(tr("mascot_logs"))
+
+        # Rebuild combos with localized strings
+        self.runners = detect_runners()
+        self._populate_language_combo()
+        self._populate_runner_combo()
+        self._refresh_status_labels()
+
+    # ------------------------------------------------------------ Actions --
 
     def _set_busy(self, busy: bool, allow_cancel: bool = False) -> None:
         self._busy = busy
@@ -855,7 +892,6 @@ class RegamaLauncherWindow(Gtk.Window):
     def _refresh_status_labels(self) -> None:
         installed_ver = get_installed_game_version()
         latest_ver = self.latest_info.game_version if self.latest_info else None
-        self.lbl_top_version.set_text(f"Linux Launcher v{__version__}")
 
         ctx = self.lbl_game_status.get_style_context()
         for c in ("status-ok", "status-warn", "status-err"):
@@ -863,25 +899,25 @@ class RegamaLauncherWindow(Gtk.Window):
 
         if installed_ver and latest_ver:
             if installed_ver == latest_ver:
-                self.lbl_game_status.set_text(f"v{installed_ver} (Güncel)")
+                self.lbl_game_status.set_text(tr("status_game_uptodate", ver=installed_ver))
                 ctx.add_class("status-ok")
-                self.btn_install_update.set_label("Yeniden Kur / Doğrula")
+                self.btn_install_update.set_label(tr("btn_reinstall_game"))
             else:
-                self.lbl_game_status.set_text(f"v{installed_ver} -> v{latest_ver} mevcut")
+                self.lbl_game_status.set_text(tr("status_game_update_avail", cur=installed_ver, latest=latest_ver))
                 ctx.add_class("status-warn")
-                self.btn_install_update.set_label(f"Güncelle (v{latest_ver})")
+                self.btn_install_update.set_label(tr("btn_update_game_ver", ver=latest_ver))
         elif installed_ver:
             self.lbl_game_status.set_text(f"v{installed_ver}")
             ctx.add_class("status-ok")
-            self.btn_install_update.set_label("Güncellemeyi Kontrol Et")
+            self.btn_install_update.set_label(tr("btn_check_updates"))
         elif latest_ver:
-            self.lbl_game_status.set_text(f"Kurulu değil (En son: v{latest_ver})")
+            self.lbl_game_status.set_text(tr("status_game_not_installed_ver", latest=latest_ver))
             ctx.add_class("status-warn")
-            self.btn_install_update.set_label(f"Oyunu İndir (v{latest_ver})")
+            self.btn_install_update.set_label(tr("btn_download_game_ver", ver=latest_ver))
         else:
-            self.lbl_game_status.set_text("Kurulu değil")
+            self.lbl_game_status.set_text(tr("status_game_not_installed"))
             ctx.add_class("status-warn")
-            self.btn_install_update.set_label("Oyunu İndir")
+            self.btn_install_update.set_label(tr("btn_download_game"))
 
         rctx = self.lbl_runner_status.get_style_context()
         for c in ("status-ok", "status-warn", "status-err"):
@@ -894,20 +930,20 @@ class RegamaLauncherWindow(Gtk.Window):
                 self.lbl_runner_status.set_text(r.label)
                 self.btn_install_proton_home.hide()
             else:
-                self.lbl_runner_status.set_text(f"{r.label} (GE-Proton kurulu değil)")
+                self.lbl_runner_status.set_text(tr("status_runner_no_ge", label=r.label))
                 rctx.add_class("status-warn")
                 self.btn_install_proton_home.show()
         except Exception:
-            self.lbl_runner_status.set_text("GE-Proton / Wine bulunamadı")
+            self.lbl_runner_status.set_text(tr("status_runner_missing"))
             rctx.add_class("status-err")
             self.btn_install_proton_home.show()
 
         if self._proton_up_to_date and ge_found:
-            self.btn_install_proton_settings.set_label("GE-Proton Güncel")
+            self.btn_install_proton_settings.set_label(tr("btn_proton_uptodate"))
             self.btn_install_proton_settings.set_sensitive(False)
         else:
             self.btn_install_proton_settings.set_label(
-                "GE-Proton Güncelle" if ge_found else "GE-Proton İndir"
+                tr("btn_update_proton") if ge_found else tr("btn_install_proton")
             )
             self.btn_install_proton_settings.set_sensitive(not self._busy)
 
@@ -917,9 +953,20 @@ class RegamaLauncherWindow(Gtk.Window):
             pctx.remove_class(c)
         self.lbl_proto_status.set_text(detail)
         pctx.add_class("status-ok" if ok else "status-warn")
-        self.btn_fix_proto.set_label("Onar" if ok else "Kaydet")
+        self.btn_fix_proto.set_label(tr("btn_repair_proto") if ok else tr("btn_fix_proto"))
+
+    def _on_language_changed(self, _widget: Gtk.Widget) -> None:
+        if self._updating_combos:
+            return
+        lang = self.combo_language.get_active_id() or "auto"
+        self.config.language = lang
+        self.config.save()
+        set_language(lang)
+        self._apply_translations()
 
     def _on_setting_changed(self, _widget: Gtk.Widget) -> None:
+        if self._updating_combos:
+            return
         self.config.runner_id = self.combo_runner.get_active_id() or "auto"
         self.config.auto_update = self.chk_auto_update.get_active()
         self.config.close_existing_sessions = self.chk_close_sessions.get_active()
@@ -929,23 +976,22 @@ class RegamaLauncherWindow(Gtk.Window):
 
     def _check_updates_async(self, then_launch_uri: Optional[str] = None) -> None:
         def _worker() -> None:
-            self.logs.log("En son sürüm bilgisi alınıyor...")
-            self._set_progress(0.15, "Sürüm kontrol ediliyor...")
+            self.logs.log(tr("log_fetching_ver"))
+            self._set_progress(0.15, tr("prog_checking_ver"))
             try:
                 info = fetch_latest_version(self.config.website_url, prefer_ipv4=self.config.prefer_ipv4)
                 self.latest_info = info
-                self.logs.log(f"En son oyun sürümü: v{info.game_version}")
+                self.logs.log(tr("log_latest_ver", ver=info.game_version))
             except Exception as e:
-                self.logs.log(f"Sürüm kontrolü başarısız: {e}")
+                self.logs.log(tr("log_check_failed", err=e))
                 GLib.idle_add(self._refresh_status_labels)
-                self._set_progress(0.0, f"Sunucuya ulaşılamadı: {e}")
+                self._set_progress(0.0, tr("prog_server_unreachable", err=e))
                 if then_launch_uri and is_game_installed():
                     self._launch_with_uri_worker(then_launch_uri)
                 return
 
             GLib.idle_add(self._refresh_status_labels)
 
-            # Quietly check if system already has the latest GE-Proton
             if has_ge_proton(self.runners):
                 try:
                     rel = fetch_latest_ge_proton(timeout=8)
@@ -966,10 +1012,10 @@ class RegamaLauncherWindow(Gtk.Window):
                 self._launch_with_uri_worker(then_launch_uri)
             else:
                 if not needs_install:
-                    self.logs.log("Her şey güncel.")
-                    self._set_progress(1.0, "Oyun güncel ve oynamaya hazır.")
+                    self.logs.log(tr("log_all_uptodate"))
+                    self._set_progress(1.0, tr("prog_ready_to_play"))
                 else:
-                    self._set_progress(0.0, f"v{self.latest_info.game_version} indirilmeye hazır.")
+                    self._set_progress(0.0, tr("prog_ready_to_download", ver=self.latest_info.game_version))
 
         threading.Thread(target=_worker, daemon=True).start()
 
@@ -988,9 +1034,9 @@ class RegamaLauncherWindow(Gtk.Window):
             )
             return True
         except Exception as e:
-            self.logs.log(f"Kurulum hatası: {e}")
-            self._set_progress(0.0, f"Hata: {e}")
-            GLib.idle_add(self._show_error, "Kurulum Hatası", str(e))
+            self.logs.log(tr("log_install_err", err=e))
+            self._set_progress(0.0, tr("prog_err", err=e))
+            GLib.idle_add(self._show_error, tr("dlg_install_err"), str(e))
             return False
         finally:
             GLib.idle_add(self._set_busy, False, False)
@@ -1029,45 +1075,45 @@ class RegamaLauncherWindow(Gtk.Window):
                 self._refresh_status_labels()
                 if result.already_installed:
                     self._show_info(
-                        "GE-Proton Zaten Güncel",
-                        f"En son sürüm ({result.tag}) sisteminde zaten kurulu:\n{result.path}",
+                        tr("dlg_proton_already_title"),
+                        tr("dlg_proton_already_body", tag=result.tag, path=result.path),
                     )
                 else:
                     self._show_info(
-                        "GE-Proton Kuruldu",
-                        f"{result.path.name} başarıyla kuruldu ve aktif çalıştırıcı olarak ayarlandı.",
+                        tr("dlg_proton_installed_title"),
+                        tr("dlg_proton_installed_body", name=result.path.name),
                     )
                 return False
 
             GLib.idle_add(_after_install)
         except Exception as e:
-            self.logs.log(f"GE-Proton kurulum hatası: {e}")
-            self._set_progress(0.0, f"GE-Proton hatası: {e}")
-            GLib.idle_add(self._show_error, "GE-Proton İndirilemedi", str(e))
+            self.logs.log(tr("log_proton_err", err=e))
+            self._set_progress(0.0, tr("prog_proton_err", err=e))
+            GLib.idle_add(self._show_error, tr("dlg_proton_err"), str(e))
         finally:
             GLib.idle_add(self._set_busy, False, False)
             GLib.idle_add(self._refresh_status_labels)
 
     def _on_cancel_download(self, _btn: Gtk.Button) -> None:
         self._cancel_requested = True
-        self.logs.log("İndirme iptal ediliyor...")
+        self.logs.log(tr("log_cancelling"))
 
     def _on_open_website(self, _btn: Gtk.Button) -> None:
         ok, _ = check_protocol_registration()
         if not ok:
             try:
                 install_desktop_integration()
-                self.logs.log("regama:// protokolü kaydedildi.")
+                self.logs.log(tr("log_proto_saved"))
                 self._refresh_status_labels()
             except Exception as e:
-                self.logs.log(f"Protokol kaydı uyarısı: {e}")
-        self.logs.log(f"Tarayıcıda açılıyor: {self.config.website_url}")
+                self.logs.log(tr("log_proto_warn", err=e))
+        self.logs.log(tr("log_opening_site", url=self.config.website_url))
         _open_path_or_url(self.config.website_url)
 
     def _on_launch_manual_uri(self, _btn: Gtk.Button) -> None:
         uri = self.entry_manual_uri.get_text().strip()
         if not is_regama_launch_uri(uri):
-            self._show_error("Geçersiz Bağlantı", "Bağlantı 'regama://launch/' ile başlamalıdır.")
+            self._show_error(tr("dlg_invalid_uri_title"), tr("dlg_invalid_uri_body"))
             return
         threading.Thread(target=self._ensure_and_launch_worker, args=(uri,), daemon=True).start()
 
@@ -1081,55 +1127,55 @@ class RegamaLauncherWindow(Gtk.Window):
         try:
             launch_arg = None
             if uri:
-                self.logs.log("Oturum bağlantısı çözümleniyor...")
+                self.logs.log(tr("log_decoding_uri"))
                 launch_arg = build_game_launch_arg(uri, website_url=self.config.website_url)
-            self._set_progress(1.0, "Regama başlatılıyor...")
+            self._set_progress(1.0, tr("prog_launching"))
             launch_game(self.config, launch_arg=launch_arg, on_log=self.logs.log)
-            self.logs.log("Regama başlatıldı.")
-            self._set_progress(1.0, "Regama çalışıyor.")
+            self.logs.log(tr("log_launched"))
+            self._set_progress(1.0, tr("prog_running"))
             if uri and self._initial_uri and self.config.close_after_protocol_launch:
                 GLib.timeout_add(1600, self._quit_cleanly)
         except Exception as e:
-            self.logs.log(f"Başlatma hatası: {e}")
-            self._set_progress(0.0, f"Başlatma hatası: {e}")
-            GLib.idle_add(self._show_error, "Oyun Başlatılamadı", str(e))
+            self.logs.log(tr("log_launch_err", err=e))
+            self._set_progress(0.0, tr("prog_launch_err", err=e))
+            GLib.idle_add(self._show_error, tr("dlg_launch_err"), str(e))
 
     def _on_install_protocol(self, _btn: Gtk.Button) -> None:
         try:
             path, note = install_desktop_integration()
-            self.logs.log(f"Protokol kaydedildi: {path} ({note})")
+            self.logs.log(tr("log_proto_saved_detail", path=path, note=note))
             self._refresh_status_labels()
-            self._show_info("Protokol Kaydedildi", f"regama:// protokolü başarıyla kaydedildi.\n({note})")
+            self._show_info(tr("dlg_proto_saved_title"), tr("dlg_proto_saved_body", note=note))
         except Exception as e:
-            self.logs.log(f"Protokol kayıt hatası: {e}")
-            self._show_error("Protokol Hatası", str(e))
+            self.logs.log(tr("log_proto_err", err=e))
+            self._show_error(tr("dlg_proto_err"), str(e))
 
     def _on_reset_prefix(self, _btn: Gtk.Button) -> None:
         if not self._confirm(
-            "Prefix'i Sıfırla",
-            f"Wine/Proton prefix klasörü silinecek:\n{get_prefix_dir()}\n\nDevam etmek istiyor musunuz?",
+            tr("dlg_reset_prefix_title"),
+            tr("dlg_reset_prefix_body", path=get_prefix_dir()),
         ):
             return
         shutil.rmtree(get_prefix_dir(), ignore_errors=True)
         get_prefix_dir().mkdir(parents=True, exist_ok=True)
-        self.logs.log("Wine/Proton prefix sıfırlandı.")
-        self._show_info("Tamamlandı", "Wine/Proton prefix sıfırlandı.")
+        self.logs.log(tr("log_prefix_reset"))
+        self._show_info(tr("dlg_done"), tr("dlg_prefix_reset_done"))
 
     def _on_remove_game(self, _btn: Gtk.Button) -> None:
         if not self._confirm(
-            "Oyunu Kaldır",
-            f"Oyun dosyaları silinecek:\n{get_game_dir()}\n\nDevam etmek istiyor musunuz?",
+            tr("dlg_remove_game_title"),
+            tr("dlg_remove_game_body", path=get_game_dir()),
         ):
             return
         shutil.rmtree(get_game_dir(), ignore_errors=True)
         get_game_dir().mkdir(parents=True, exist_ok=True)
-        self.logs.log("Oyun dosyaları kaldırıldı.")
+        self.logs.log(tr("log_game_removed"))
         self._refresh_status_labels()
 
     def _on_copy_logs(self, _btn: Gtk.Button) -> None:
         cb = Gtk.Clipboard.get(Gdk.SELECTION_CLIPBOARD)
         cb.set_text(self.logs.get_all_text(), -1)
-        self.logs.log("Kayıtlar panoya kopyalandı.")
+        self.logs.log(tr("log_logs_copied"))
 
     def _show_error(self, title: str, message: str) -> bool:
         dlg = Gtk.MessageDialog(
@@ -1184,15 +1230,13 @@ class RegamaLauncherWindow(Gtk.Window):
 
 
 class ProtocolSplashWindow(Gtk.Window):
-    """
-    1:1 faithful compact Regama splash window shown when launched from the browser
-    via regama://launch/<token>.
-    """
+    """Compact Regama splash window shown when launched from the browser via regama://launch/<token>."""
 
     def __init__(self, uri: str) -> None:
         super().__init__(title=APP_NAME)
         self.uri = uri
         self.config = LauncherConfig.load()
+        set_language(self.config.language)
         self.logs = LogSink()
         self._switched_to_full = False
 
@@ -1237,12 +1281,12 @@ class ProtocolSplashWindow(Gtk.Window):
         left.pack_start(self.progressbar, False, False, 0)
 
         bottom = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
-        self.lbl_status = Gtk.Label(label="Hazırlanıyor...")
+        self.lbl_status = Gtk.Label(label=tr("splash_preparing"))
         self.lbl_status.set_xalign(0)
         self.lbl_status.get_style_context().add_class("sub-text")
         bottom.pack_start(self.lbl_status, True, True, 0)
 
-        btn_full = Gtk.Button(label="Ayarlar")
+        btn_full = Gtk.Button(label=tr("tab_settings"))
         btn_full.get_style_context().add_class("regama-btn-default")
         btn_full.connect("clicked", self._open_full_ui)
         bottom.pack_end(btn_full, False, False, 0)
@@ -1275,20 +1319,20 @@ class ProtocolSplashWindow(Gtk.Window):
 
     def _run_protocol_flow(self) -> None:
         try:
-            self.logs.log("Başlatılıyor...")
-            self._set_status(0.15, "Sürüm kontrol ediliyor...")
+            self.logs.log(tr("splash_starting"))
+            self._set_status(0.15, tr("prog_checking_ver"))
 
             latest = None
             try:
-                self.logs.log("En son sürüm bilgisi alınıyor...")
+                self.logs.log(tr("log_fetching_ver"))
                 latest = fetch_latest_version(self.config.website_url, prefer_ipv4=self.config.prefer_ipv4)
-                self.logs.log(f"En son sürüm: v{latest.game_version}")
+                self.logs.log(tr("log_latest_ver", ver=latest.game_version))
             except Exception as e:
-                self.logs.log(f"Sürüm kontrolü atlandı: {e}")
+                self.logs.log(tr("splash_skip_ver", err=e))
 
             installed_ver = get_installed_game_version()
             if latest and ((not is_game_installed()) or (self.config.auto_update and installed_ver != latest.game_version)):
-                self.logs.log(f"Oyun güncelleniyor (v{latest.game_version})...")
+                self.logs.log(tr("splash_updating", ver=latest.game_version))
                 install_or_update_game(
                     latest,
                     prefer_ipv4=self.config.prefer_ipv4,
@@ -1296,28 +1340,28 @@ class ProtocolSplashWindow(Gtk.Window):
                     on_log=self.logs.log,
                 )
             elif not is_game_installed():
-                raise RuntimeError("Oyun kurulu değil ve sunucudan indirilemedi.")
+                raise RuntimeError(tr("splash_not_installed_err"))
             else:
-                self.logs.log("Oyun güncel.")
+                self.logs.log(tr("splash_uptodate"))
 
             if not detect_runners():
-                self.logs.log("Sistemde GE-Proton veya Wine bulunamadı, GE-Proton indiriliyor...")
+                self.logs.log(tr("splash_auto_proton"))
                 download_and_install_ge_proton(
                     on_progress=self._set_status,
                     on_log=self.logs.log,
                 )
 
-            self._set_status(0.95, "Regama başlatılıyor...")
-            self.logs.log("Regama başlatılıyor...")
+            self._set_status(0.95, tr("prog_launching"))
+            self.logs.log(tr("prog_launching"))
             launch_arg = build_game_launch_arg(self.uri, website_url=self.config.website_url)
             launch_game(self.config, launch_arg=launch_arg, on_log=self.logs.log)
-            self._set_status(1.0, "Regama başlatıldı.")
+            self._set_status(1.0, tr("splash_launched"))
 
             if self.config.close_after_protocol_launch:
                 GLib.timeout_add(1600, self._auto_close)
         except Exception as e:
-            self.logs.log(f"Hata: {e}")
-            self._set_status(0.0, f"Hata: {e}")
+            self.logs.log(tr("prog_err", err=e))
+            self._set_status(0.0, tr("prog_err", err=e))
 
     def _auto_close(self) -> bool:
         if not self._switched_to_full:

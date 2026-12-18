@@ -61,6 +61,7 @@ def get_settings_path() -> Path:
 @dataclass
 class LauncherConfig:
     website_url: str = WEBSITE_URL
+    language: str = "auto"  # "auto", "tr", "en", "es", "pl", "ru"
     runner_id: str = "auto"  # "auto", "umu:<proton_path>", "wine:<path>"
     auto_update: bool = True
     close_existing_sessions: bool = True
