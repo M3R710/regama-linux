@@ -1,4 +1,4 @@
-"""Zero-dependency Linux Discord Rich Presence (IPC) client for Regama."""
+"""Zero-dependency Linux Discord Rich Presence (Unix IPC) client for Regama."""
 
 from __future__ import annotations
 
@@ -26,7 +26,7 @@ OP_PONG = 4
 
 
 def find_discord_ipc_sockets() -> list[str]:
-    """Return candidate Linux Unix domain sockets for Discord / Flatpak / Snap / Vesktop."""
+    """Return candidate Linux Unix domain sockets for native, Flatpak, Snap Discord & Vesktop."""
     candidates: list[str] = []
     runtime_dirs: list[Path] = []
 
@@ -52,18 +52,31 @@ def find_discord_ipc_sockets() -> list[str]:
     ]
 
     seen: set[str] = set()
+
+    def _check_dir(folder: Path) -> None:
+        if not folder.is_dir():
+            return
+        for idx in range(10):
+            sock_path = str(folder / f"discord-ipc-{idx}")
+            if sock_path not in seen and os.path.exists(sock_path):
+                seen.add(sock_path)
+                candidates.append(sock_path)
+
     for base in runtime_dirs:
         if not base.is_dir():
             continue
         for sub in subpaths:
-            folder = base / sub if sub else base
-            if not folder.is_dir():
-                continue
-            for idx in range(10):
-                sock_path = str(folder / f"discord-ipc-{idx}")
-                if sock_path not in seen and os.path.exists(sock_path):
-                    seen.add(sock_path)
-                    candidates.append(sock_path)
+            _check_dir(base / sub if sub else base)
+
+        # Also scan Flatpak per-app xdg-run sandboxes (e.g. .flatpak/dev.vencord.Vesktop/xdg-run/)
+        flatpak_root = base / ".flatpak"
+        if flatpak_root.is_dir():
+            try:
+                for app_dir in sorted(flatpak_root.iterdir()):
+                    _check_dir(app_dir / "xdg-run")
+            except OSError:
+                pass
+
     return candidates
 
 
@@ -78,6 +91,7 @@ class DiscordRPC:
         self.client_id = client_id
         self._log = on_log or (lambda _m: None)
         self._sock: Optional[socket.socket] = None
+        self._socket_path: Optional[str] = None
         self._lock = threading.Lock()
         self._stop_event = threading.Event()
         self._enabled = False
@@ -89,6 +103,10 @@ class DiscordRPC:
     @property
     def is_connected(self) -> bool:
         return self._connected
+
+    @property
+    def socket_path(self) -> Optional[str]:
+        return self._socket_path
 
     def start(self) -> None:
         with self._lock:
@@ -180,9 +198,10 @@ class DiscordRPC:
                 self._send_locked(OP_HANDSHAKE, {"v": 1, "client_id": self.client_id})
                 opcode, _data = self._recv_frame_locked()
                 if opcode == OP_FRAME:
+                    self._socket_path = sock_path
                     self._connected = True
                     self._dirty = True
-                    self._log(f"Discord RPC connected ({os.path.basename(sock_path)}).")
+                    self._log(f"Discord RPC connected ({sock_path}).")
                     return True
             except Exception:
                 try:
@@ -202,7 +221,6 @@ class DiscordRPC:
             "nonce": str(uuid.uuid4()),
         }
         self._send_locked(OP_FRAME, payload)
-        # Drain response frame (non-fatal if timed out)
         try:
             self._recv_frame_locked()
         except socket.timeout:
@@ -228,6 +246,7 @@ class DiscordRPC:
             except Exception:
                 pass
         self._sock = None
+        self._socket_path = None
         self._connected = False
 
     def _loop(self) -> None:
