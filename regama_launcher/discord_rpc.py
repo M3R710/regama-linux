@@ -383,15 +383,17 @@ class DiscordRPC:
         if start_timestamp is not None:
             activity["timestamps"] = {"start": int(start_timestamp)}
 
-        # Discord RPC does not allow 'buttons' and 'secrets' in the same activity.
-        # When join_secret is provided, set party + secrets.join to enable Discord's
-        # native "+ Invite to Play" chat invite card & Join button.
-        if join_secret:
-            p_cur, p_max = party_size if party_size else (1, 16)
+        if party_size:
+            p_cur, p_max = party_size
             activity["party"] = {
                 "id": (party_id or "regama-party")[:128],
                 "size": [max(1, int(p_cur)), max(max(1, int(p_cur)), int(p_max))],
             }
+
+        # Discord RPC allows party + buttons together (only secrets + buttons conflict).
+        if join_secret:
+            if "party" not in activity:
+                activity["party"] = {"id": (party_id or "regama-party")[:128], "size": [1, 16]}
             activity["secrets"] = {"join": join_secret[:128]}
         else:
             final_buttons = buttons if buttons is not None else [{"label": "regama.xyz", "url": website_url}]

@@ -520,8 +520,11 @@ def _apply_session_rpc(
         map_name = session.planet_name or f"Map #{session.planet_id}"
         mode_label = mode_map.get(session.game_mode, tr("rpc_mode_play"))
         party_id = f"regama-planet-{session.planet_id}" if session.planet_id else None
-        join_secret = f"{JOIN_SECRET_PREFIX}{session.planet_id}" if session.planet_id else None
         party_size = (max(1, session.player_count), 16) if session.planet_id else None
+        buttons = []
+        if session.planet_id:
+            buttons.append({"label": tr("rpc_btn_open_game"), "url": f"{base}games/play/{session.planet_id}"})
+        buttons.append({"label": "regama.xyz", "url": base})
 
         if session.image_url:
             rpc.set_activity(
@@ -534,7 +537,7 @@ def _apply_session_rpc(
                 small_text=f"Regama v{game_ver} • Linux",
                 party_id=party_id,
                 party_size=party_size,
-                join_secret=join_secret,
+                buttons=buttons,
                 website_url=base,
             )
         else:
@@ -546,7 +549,7 @@ def _apply_session_rpc(
                 large_text=f"Regama v{game_ver} • Linux",
                 party_id=party_id,
                 party_size=party_size,
-                join_secret=join_secret,
+                buttons=buttons,
                 website_url=base,
             )
         return
@@ -748,6 +751,13 @@ class RegamaLauncherWindow(Gtk.Window):
         self.btn_install_update.get_style_context().add_class("regama-btn-green")
         self.btn_install_update.connect("clicked", self._on_install_or_update)
         btn_row.pack_start(self.btn_install_update, True, True, 0)
+
+        self.btn_copy_invite = Gtk.Button(label="")
+        self.btn_copy_invite.get_style_context().add_class("regama-btn-default")
+        self.btn_copy_invite.connect("clicked", self._on_copy_invite_link)
+        self.btn_copy_invite.set_no_show_all(True)
+        self.btn_copy_invite.hide()
+        btn_row.pack_start(self.btn_copy_invite, False, False, 0)
 
         self.btn_cancel = Gtk.Button(label="")
         self.btn_cancel.get_style_context().add_class("regama-btn-danger")
@@ -960,6 +970,7 @@ class RegamaLauncherWindow(Gtk.Window):
         self.exp_manual_uri.set_label(tr("exp_manual_uri"))
         self.btn_manual_go.set_label(tr("btn_launch"))
         self.btn_open_site.set_label(tr("btn_open_site"))
+        self.btn_copy_invite.set_label(tr("btn_copy_invite"))
         self.btn_cancel.set_label(tr("btn_cancel"))
         if not self._busy:
             self.lbl_progress.set_text(tr("status_ready"))
@@ -1010,6 +1021,10 @@ class RegamaLauncherWindow(Gtk.Window):
 
     def _sync_discord_rpc(self) -> None:
         ver = get_installed_game_version() or (self.latest_info.game_version if self.latest_info else "?")
+        if self._game_running and self._session_info and self._session_info.planet_id:
+            self.btn_copy_invite.show()
+        else:
+            self.btn_copy_invite.hide()
         _apply_session_rpc(
             self.rpc,
             self.config,
@@ -1018,6 +1033,15 @@ class RegamaLauncherWindow(Gtk.Window):
             self._game_start_ts,
             ver,
         )
+
+    def _on_copy_invite_link(self, _btn: Gtk.Button) -> None:
+        if not (self._session_info and self._session_info.planet_id):
+            return
+        base = self.config.website_url if self.config.website_url.endswith("/") else self.config.website_url + "/"
+        url = f"{base}games/play/{self._session_info.planet_id}"
+        cb = Gtk.Clipboard.get(Gdk.SELECTION_CLIPBOARD)
+        cb.set_text(url, -1)
+        self.logs.log(tr("log_invite_copied", url=url))
 
     # ------------------------------------------------------------ Actions --
 
