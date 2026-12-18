@@ -1,0 +1,155 @@
+#!/usr/bin/python3
+"""Regama Linux Launcher CLI & GUI entrypoint."""
+
+from __future__ import annotations
+
+import argparse
+import sys
+from pathlib import Path
+
+# Ensure local package is importable even when invoked via symlink or .desktop
+ROOT = Path(__file__).resolve().parent
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
+
+from regama_launcher import APP_NAME, __version__
+from regama_launcher.api import (
+    fetch_latest_version,
+    get_installed_game_version,
+    install_or_update_game,
+    is_game_installed,
+)
+from regama_launcher.config import LauncherConfig
+from regama_launcher.protocol import (
+    build_game_launch_arg,
+    check_protocol_registration,
+    install_desktop_integration,
+    is_regama_launch_uri,
+    uninstall_desktop_integration,
+)
+from regama_launcher.runner import (
+    detect_runners,
+    download_and_install_ge_proton,
+    has_ge_proton,
+    launch_game,
+    resolve_runner,
+)
+
+
+def cmd_check() -> int:
+    cfg = LauncherConfig.load()
+    print(f"{APP_NAME} Linux v{__version__}")
+    print(f"Website: {cfg.website_url}")
+    print(f"Installed game: {get_installed_game_version() or 'Not installed'}")
+    try:
+        latest = fetch_latest_version(cfg.website_url, prefer_ipv4=cfg.prefer_ipv4)
+        print(f"Latest game: v{latest.game_version} ({latest.game_download_url})")
+    except Exception as e:
+        print(f"Latest game: Error ({e})")
+
+    ok, detail = check_protocol_registration()
+    print(f"Protocol regama://: {'OK' if ok else 'NOT REGISTERED'} ({detail})")
+
+    runners = detect_runners()
+    print(f"Detected runners ({len(runners)}):")
+    for r in runners:
+        print(f"  - [{r.id}] {r.label}")
+    try:
+        active = resolve_runner(cfg, runners)
+        print(f"Active runner: {active.label}")
+    except Exception as e:
+        print(f"Active runner: NONE ({e})")
+    return 0
+
+
+def cmd_update() -> int:
+    cfg = LauncherConfig.load()
+    latest = fetch_latest_version(cfg.website_url, prefer_ipv4=cfg.prefer_ipv4)
+    installed = get_installed_game_version()
+    if is_game_installed() and installed == latest.game_version:
+        print(f"Regama zaten güncel (v{installed}).")
+        return 0
+
+    def _prog(frac: float, msg: str) -> None:
+        print(f"\r[{int(frac * 100):3d}%] {msg:<60}", end="", flush=True)
+
+    install_or_update_game(
+        latest,
+        prefer_ipv4=cfg.prefer_ipv4,
+        on_progress=_prog,
+        on_log=lambda m: print(f"\n{m}"),
+    )
+    print()
+    return 0
+
+
+def cmd_install_proton() -> int:
+    def _prog(frac: float, msg: str) -> None:
+        print(f"\r[{int(frac * 100):3d}%] {msg:<65}", end="", flush=True)
+
+    result = download_and_install_ge_proton(
+        on_progress=_prog,
+        on_log=lambda m: print(f"\n{m}"),
+    )
+    if result.already_installed:
+        print(f"\nZaten güncel ({result.tag}): {result.path}")
+    else:
+        print(f"\nKuruldu ({result.tag}): {result.path}")
+    return 0
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(
+        prog="regama-launcher",
+        description="Regama (KoGaMa Revive) Linux Launcher",
+    )
+    parser.add_argument(
+        "uri",
+        nargs="?",
+        help="İsteğe bağlı regama://launch/<token> bağlantısı",
+    )
+    parser.add_argument("--check", action="store_true", help="Sistem, sürüm, runner ve protokol durumunu yazdır")
+    parser.add_argument("--update", action="store_true", help="Arayüz açmadan oyunu indir / güncelle")
+    parser.add_argument("--install-proton", action="store_true", help="En son GE-Proton sürümünü indir ve kur")
+    parser.add_argument("--install-desktop", action="store_true", help=".desktop kısayolu ve regama:// protokolünü kur")
+    parser.add_argument("--uninstall-desktop", action="store_true", help=".desktop kısayolu ve regama:// protokolünü kaldır")
+    parser.add_argument("--full-ui", action="store_true", help="URI verilse bile tam pencereyi aç")
+    parser.add_argument("--headless-launch", action="store_true", help="Arayüz olmadan oyunu başlat (opsiyonel URI ile)")
+    parser.add_argument("--version", action="version", version=f"%(prog)s {__version__}")
+
+    args = parser.parse_args(argv)
+
+    if args.check:
+        return cmd_check()
+
+    if args.install_desktop:
+        path, note = install_desktop_integration()
+        print(f"Kuruldu: {path} ({note})")
+        return 0
+
+    if args.uninstall_desktop:
+        uninstall_desktop_integration()
+        print("Desktop kısayolu ve protokol kaydı kaldırıldı.")
+        return 0
+
+    if args.update:
+        return cmd_update()
+
+    if args.install_proton:
+        return cmd_install_proton()
+
+    if args.headless_launch:
+        cfg = LauncherConfig.load()
+        if not is_game_installed():
+            cmd_update()
+        launch_arg = build_game_launch_arg(args.uri, cfg.website_url) if (args.uri and is_regama_launch_uri(args.uri)) else None
+        proc = launch_game(cfg, launch_arg=launch_arg, on_log=print)
+        return proc.wait()
+
+    from regama_launcher.ui import run_gui
+
+    return run_gui(uri=args.uri, force_full=args.full_ui)
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

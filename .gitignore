@@ -1,0 +1,15 @@
+# Windows official installer/binaries (do not commit)
+RegamaLauncher.exe
+*.exe
+
+# Python bytecode & caches
+__pycache__/
+*.py[cod]
+*$py.class
+.venv/
+venv/
+*.egg-info/
+
+# Logs & local temp files
+*.log
+.DS_Store
