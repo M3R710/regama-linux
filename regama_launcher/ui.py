@@ -35,10 +35,12 @@ from .config import (
     get_prefix_dir,
 )
 from .discord_rpc import (
+    JOIN_SECRET_PREFIX,
     REGAMA_DISCORD_LARGE_IMAGE,
     DiscordRPC,
     RegamaSessionInfo,
     RegamaSessionWatcher,
+    parse_join_secret_planet_id,
 )
 from .i18n import SUPPORTED_LANGUAGES, set_language, tr
 from .protocol import (
@@ -517,10 +519,9 @@ def _apply_session_rpc(
     if session and (session.planet_name or session.planet_id):
         map_name = session.planet_name or f"Map #{session.planet_id}"
         mode_label = mode_map.get(session.game_mode, tr("rpc_mode_play"))
-        buttons = []
-        if session.planet_id:
-            buttons.append({"label": tr("rpc_btn_open_game"), "url": f"{base}games/play/{session.planet_id}"})
-        buttons.append({"label": "regama.xyz", "url": base})
+        party_id = f"regama-planet-{session.planet_id}" if session.planet_id else None
+        join_secret = f"{JOIN_SECRET_PREFIX}{session.planet_id}" if session.planet_id else None
+        party_size = (max(1, session.player_count), 16) if session.planet_id else None
 
         if session.image_url:
             rpc.set_activity(
@@ -531,7 +532,9 @@ def _apply_session_rpc(
                 large_text=map_name,
                 small_image=REGAMA_DISCORD_LARGE_IMAGE,
                 small_text=f"Regama v{game_ver} • Linux",
-                buttons=buttons,
+                party_id=party_id,
+                party_size=party_size,
+                join_secret=join_secret,
                 website_url=base,
             )
         else:
@@ -541,7 +544,9 @@ def _apply_session_rpc(
                 start_timestamp=start_ts or int(time.time()),
                 large_image=REGAMA_DISCORD_LARGE_IMAGE,
                 large_text=f"Regama v{game_ver} • Linux",
-                buttons=buttons,
+                party_id=party_id,
+                party_size=party_size,
+                join_secret=join_secret,
                 website_url=base,
             )
         return
@@ -567,7 +572,7 @@ class RegamaLauncherWindow(Gtk.Window):
         set_language(self.config.language)
 
         self.logs = LogSink()
-        self.rpc = DiscordRPC(on_log=self.logs.log)
+        self.rpc = DiscordRPC(on_log=self.logs.log, on_join=self._on_discord_join_invite)
         self._game_running = False
         self._game_start_ts: Optional[int] = None
         self._session_info: Optional[RegamaSessionInfo] = None
@@ -989,6 +994,14 @@ class RegamaLauncherWindow(Gtk.Window):
         self._refresh_status_labels()
         self._sync_discord_rpc()
 
+    def _on_discord_join_invite(self, secret: str) -> None:
+        planet_id = parse_join_secret_planet_id(secret)
+        if not planet_id:
+            return
+        self.logs.log(tr("log_discord_join", id=planet_id))
+        base = self.config.website_url if self.config.website_url.endswith("/") else self.config.website_url + "/"
+        _open_path_or_url(f"{base}games/play/{planet_id}")
+
     def _on_session_info_update(self, info: RegamaSessionInfo) -> None:
         self._session_info = info
         if info.planet_name:
@@ -1394,7 +1407,7 @@ class ProtocolSplashWindow(Gtk.Window):
         self.config = LauncherConfig.load()
         set_language(self.config.language)
         self.logs = LogSink()
-        self.rpc = DiscordRPC(on_log=self.logs.log)
+        self.rpc = DiscordRPC(on_log=self.logs.log, on_join=self._on_discord_join_invite)
         self._switched_to_full = False
         self._game_exited = False
         self._hidden_for_rpc = False
@@ -1487,6 +1500,14 @@ class ProtocolSplashWindow(Gtk.Window):
         self.progressbar.set_fraction(max(0.0, min(1.0, frac)))
         self.lbl_status.set_text(text)
         return False
+
+    def _on_discord_join_invite(self, secret: str) -> None:
+        planet_id = parse_join_secret_planet_id(secret)
+        if not planet_id:
+            return
+        self.logs.log(tr("log_discord_join", id=planet_id))
+        base = self.config.website_url if self.config.website_url.endswith("/") else self.config.website_url + "/"
+        _open_path_or_url(f"{base}games/play/{planet_id}")
 
     def _on_session_info_update(self, info: RegamaSessionInfo) -> None:
         self._session_info = info

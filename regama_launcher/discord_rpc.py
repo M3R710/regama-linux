@@ -1,4 +1,4 @@
-"""Zero-dependency Linux Discord Rich Presence (Unix IPC) + live Regama session watcher."""
+"""Zero-dependency Linux Discord Rich Presence (Unix IPC), chat invites (ACTIVITY_JOIN), and live Regama session watcher."""
 
 from __future__ import annotations
 
@@ -6,6 +6,7 @@ import html
 import json
 import os
 import re
+import select
 import socket
 import struct
 import threading
@@ -25,6 +26,7 @@ REGAMA_DISCORD_LARGE_IMAGE = (
     "https://cdn.discordapp.com/app-icons/1517879792962244758/0216f0972aed2bfdc691a779a4bf157a.png"
 )
 REGAMA_PLANET_IMAGE_TMPL = "https://cdn.regama.xyz/generated/planets/images/{planet_id}.jpg"
+JOIN_SECRET_PREFIX = "regama:planet:"
 
 OP_HANDSHAKE = 0
 OP_FRAME = 1
@@ -39,6 +41,19 @@ class RegamaSessionInfo:
     planet_name: Optional[str] = None
     game_mode: Optional[int] = None  # 0=Build, 1=Play, 2=Avatar, 3=Model
     image_url: Optional[str] = None
+    player_count: int = 1
+
+
+def parse_join_secret_planet_id(secret: str) -> Optional[int]:
+    """Parse 'regama:planet:<id>' from Discord ACTIVITY_JOIN secret."""
+    if not secret:
+        return None
+    s = secret.strip()
+    if s.startswith(JOIN_SECRET_PREFIX):
+        rest = s[len(JOIN_SECRET_PREFIX):].strip()
+        if rest.isdigit():
+            return int(rest)
+    return None
 
 
 def find_discord_ipc_sockets() -> list[str]:
@@ -137,7 +152,6 @@ def _fetch_planet_title_fallback(planet_id: int, website_url: str = "https://reg
             m = re.search(r"<title>([^<]+)</title>", r.text, re.IGNORECASE)
         if m:
             raw = html.unescape(m.group(1)).strip()
-            # Strip trailing " - ReGaMa ..."
             title = re.split(r"\s+-\s+ReGaMa", raw, maxsplit=1, flags=re.IGNORECASE)[0].strip()
             return title or None
     except Exception:
@@ -146,10 +160,12 @@ def _fetch_planet_title_fallback(planet_id: int, website_url: str = "https://reg
 
 
 class RegamaSessionWatcher:
-    """Watches Regama's Unity Player.log while the game runs to extract live map name, cover art, and mode."""
+    """Watches Regama's Unity Player.log while the game runs to extract live map name, cover art, mode, and players."""
 
     _RE_WEBPARAMS = re.compile(r"WEBPARAMS:\s*(\{.*\})")
     _RE_PLANET_NAME = re.compile(r"\[DiscordRPC\]\s*planet name\s*=\s*(.+)")
+    _RE_ADD_PLAYER = re.compile(r"^Adding player\s+(.+?)\s+(\d+)$")
+    _RE_REMOVE_PLAYER = re.compile(r"^(?:Removing player|RemovePlayer)\s+(.+)$")
 
     def __init__(
         self,
@@ -179,6 +195,7 @@ class RegamaSessionWatcher:
 
     def _run(self) -> None:
         info = RegamaSessionInfo()
+        players: set[str] = set()
         pos = 0
         active_log: Optional[Path] = None
         fetched_image_for: Optional[int] = None
@@ -190,11 +207,11 @@ class RegamaSessionWatcher:
             if log_path is not None:
                 try:
                     st = log_path.stat()
-                    # Wait until the new game session has touched/rewritten Player.log
                     if st.st_mtime >= self._launch_ts - 2.0:
                         if active_log != log_path or st.st_size < pos:
                             active_log = log_path
                             pos = 0
+                            players.clear()
                         with open(log_path, "r", encoding="utf-8", errors="replace") as f:
                             f.seek(pos)
                             chunk = f.read()
@@ -213,6 +230,8 @@ class RegamaSessionWatcher:
                                             info.planet_id = pid
                                             info.planet_name = None
                                             info.image_url = None
+                                            players.clear()
+                                            info.player_count = 1
                                             webparams_seen_at = time.monotonic()
                                             changed = True
                                         if isinstance(gmode, int) and gmode != info.game_mode:
@@ -226,6 +245,22 @@ class RegamaSessionWatcher:
                                     if pname and pname != info.planet_name:
                                         info.planet_name = pname
                                         changed = True
+                                m_add = self._RE_ADD_PLAYER.match(line)
+                                if m_add:
+                                    players.add(m_add.group(1).strip())
+                                    new_cnt = max(1, min(16, len(players)))
+                                    if new_cnt != info.player_count:
+                                        info.player_count = new_cnt
+                                        changed = True
+                                m_rem = self._RE_REMOVE_PLAYER.match(line)
+                                if m_rem:
+                                    rem_name = m_rem.group(1).strip().split()[0]
+                                    if rem_name in players:
+                                        players.discard(rem_name)
+                                        new_cnt = max(1, min(16, len(players)))
+                                        if new_cnt != info.player_count:
+                                            info.player_count = new_cnt
+                                            changed = True
 
                             if info.planet_id and fetched_image_for != info.planet_id:
                                 fetched_image_for = info.planet_id
@@ -241,12 +276,12 @@ class RegamaSessionWatcher:
                                         planet_name=info.planet_name,
                                         game_mode=info.game_mode,
                                         image_url=info.image_url,
+                                        player_count=info.player_count,
                                     )
                                 )
                 except OSError:
                     pass
 
-            # If we got planetID but Player.log didn't emit [DiscordRPC] planet name within 2s, fetch title from web
             if (
                 info.planet_id
                 and not info.planet_name
@@ -264,6 +299,7 @@ class RegamaSessionWatcher:
                             planet_name=info.planet_name,
                             game_mode=info.game_mode,
                             image_url=info.image_url,
+                            player_count=info.player_count,
                         )
                     )
 
@@ -271,15 +307,17 @@ class RegamaSessionWatcher:
 
 
 class DiscordRPC:
-    """Thread-safe Discord IPC Rich Presence manager with background auto-reconnect."""
+    """Thread-safe Discord IPC Rich Presence manager supporting chat invites (party + secrets.join + ACTIVITY_JOIN)."""
 
     def __init__(
         self,
         client_id: str = REGAMA_DISCORD_CLIENT_ID,
         on_log: Optional[Callable[[str], None]] = None,
+        on_join: Optional[Callable[[str], None]] = None,
     ) -> None:
         self.client_id = client_id
         self._log = on_log or (lambda _m: None)
+        self._on_join = on_join
         self._sock: Optional[socket.socket] = None
         self._socket_path: Optional[str] = None
         self._lock = threading.Lock()
@@ -323,6 +361,9 @@ class DiscordRPC:
         small_image: Optional[str] = None,
         small_text: Optional[str] = None,
         buttons: Optional[list[dict[str, str]]] = None,
+        party_id: Optional[str] = None,
+        party_size: Optional[tuple[int, int]] = None,
+        join_secret: Optional[str] = None,
         website_url: str = "https://regama.xyz/",
     ) -> None:
         assets: dict[str, str] = {
@@ -334,22 +375,33 @@ class DiscordRPC:
             if small_text:
                 assets["small_text"] = small_text[:128]
 
-        final_buttons = buttons if buttons is not None else [{"label": "regama.xyz", "url": website_url}]
-        clean_buttons = [
-            {"label": b["label"][:32], "url": b["url"]}
-            for b in final_buttons[:2]
-            if b.get("label") and b.get("url")
-        ]
-
         activity: dict = {
             "details": details[:128],
             "state": state[:128],
             "assets": assets,
         }
-        if clean_buttons:
-            activity["buttons"] = clean_buttons
         if start_timestamp is not None:
             activity["timestamps"] = {"start": int(start_timestamp)}
+
+        # Discord RPC does not allow 'buttons' and 'secrets' in the same activity.
+        # When join_secret is provided, set party + secrets.join to enable Discord's
+        # native "+ Invite to Play" chat invite card & Join button.
+        if join_secret:
+            p_cur, p_max = party_size if party_size else (1, 16)
+            activity["party"] = {
+                "id": (party_id or "regama-party")[:128],
+                "size": [max(1, int(p_cur)), max(max(1, int(p_cur)), int(p_max))],
+            }
+            activity["secrets"] = {"join": join_secret[:128]}
+        else:
+            final_buttons = buttons if buttons is not None else [{"label": "regama.xyz", "url": website_url}]
+            clean_buttons = [
+                {"label": b["label"][:32], "url": b["url"]}
+                for b in final_buttons[:2]
+                if b.get("label") and b.get("url")
+            ]
+            if clean_buttons:
+                activity["buttons"] = clean_buttons
 
         with self._lock:
             self._activity = activity
@@ -394,6 +446,23 @@ class DiscordRPC:
             data = {}
         return opcode, data
 
+    def _handle_incoming_frame_locked(self, opcode: int, data: dict) -> None:
+        if opcode == OP_PING:
+            try:
+                self._send_locked(OP_PONG, data)
+            except Exception:
+                pass
+            return
+        if opcode == OP_CLOSE:
+            raise ConnectionError("Discord IPC requested close")
+        if opcode == OP_FRAME:
+            evt = data.get("evt")
+            if evt == "ACTIVITY_JOIN":
+                secret = str((data.get("data") or {}).get("secret") or "")
+                if secret and self._on_join:
+                    cb = self._on_join
+                    threading.Thread(target=cb, args=(secret,), daemon=True).start()
+
     def _connect_locked(self) -> bool:
         for sock_path in find_discord_ipc_sockets():
             s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
@@ -404,6 +473,22 @@ class DiscordRPC:
                 self._send_locked(OP_HANDSHAKE, {"v": 1, "client_id": self.client_id})
                 opcode, _data = self._recv_frame_locked()
                 if opcode == OP_FRAME:
+                    # Subscribe to ACTIVITY_JOIN so clicking Join on Discord chat invites opens the map
+                    try:
+                        self._send_locked(
+                            OP_FRAME,
+                            {
+                                "cmd": "SUBSCRIBE",
+                                "evt": "ACTIVITY_JOIN",
+                                "args": {},
+                                "nonce": str(uuid.uuid4()),
+                            },
+                        )
+                        op_sub, data_sub = self._recv_frame_locked()
+                        self._handle_incoming_frame_locked(op_sub, data_sub)
+                    except Exception:
+                        pass
+
                     self._socket_path = sock_path
                     self._connected = True
                     self._dirty = True
@@ -428,7 +513,8 @@ class DiscordRPC:
         }
         self._send_locked(OP_FRAME, payload)
         try:
-            self._recv_frame_locked()
+            op, data = self._recv_frame_locked()
+            self._handle_incoming_frame_locked(op, data)
         except socket.timeout:
             pass
         self._dirty = False
@@ -458,6 +544,7 @@ class DiscordRPC:
     def _loop(self) -> None:
         reconnect_backoff = 0.0
         while not self._stop_event.is_set():
+            sock_to_poll: Optional[socket.socket] = None
             with self._lock:
                 if not self._enabled:
                     self._clear_and_close_locked()
@@ -474,5 +561,24 @@ class DiscordRPC:
                     except Exception:
                         self._clear_and_close_locked()
                         reconnect_backoff = time.monotonic() + 5.0
+                if self._connected and self._sock is not None:
+                    sock_to_poll = self._sock
 
-            self._stop_event.wait(0.8)
+            if sock_to_poll is not None:
+                try:
+                    readable, _, _ = select.select([sock_to_poll], [], [], 0.35)
+                except Exception:
+                    readable = []
+                if readable:
+                    with self._lock:
+                        if self._connected and self._sock is sock_to_poll:
+                            try:
+                                op, data = self._recv_frame_locked()
+                                self._handle_incoming_frame_locked(op, data)
+                            except socket.timeout:
+                                pass
+                            except Exception:
+                                self._clear_and_close_locked()
+                                reconnect_backoff = time.monotonic() + 5.0
+            else:
+                self._stop_event.wait(0.5)
